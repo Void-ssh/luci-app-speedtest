@@ -28,6 +28,17 @@ WG_SERVERS=""
 # Check with:  ip link show type wireguard
 WG_IFACE="wgclient1"
 
+# ── Schedule ────────────────────────────────────────────────────────────────
+# Hours between automatic tests: 0 = off, or 1, 2, 3, 4, 6, 8, 12, 24.
+# The Settings tab applies this for you. After editing by hand, run:
+#   /root/website/speedtest-schedule.sh
+SCHEDULE_HOURS=0
+SCHEDULE_TARGET="both"    # bb, wg or both
+
+# ── Live progress ───────────────────────────────────────────────────────────
+# 1 = show speeds on the page while a test runs. 0 = plain output, as in 1.0.x.
+ST_LIVE=1
+
 # ── Limits ──────────────────────────────────────────────────────────────────
 MAX_ROWS=200          # CSV data rows retained (header always kept)
 MAX_LOG_LINES=200     # lines retained in /tmp/speedtest-*.log
@@ -35,7 +46,7 @@ BB_TIMEOUT=90         # seconds before the broadband test is killed
 WG_TIMEOUT=120        # seconds before the VPN test is killed
 
 # ── Security ────────────────────────────────────────────────────────────────
-# 1 = CGI endpoints require a valid LuCI session cookie (recommended).
+# 1 = CGI endpoints require a LuCI login with access to this app (recommended).
 # 0 = no authentication. Only set to 0 if session validation misbehaves on
 #     your build; check /tmp/speedtest-cgi.log for the reason first.
 ST_AUTH=1

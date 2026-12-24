@@ -25,14 +25,19 @@ fi
 rm -f /www/speedtest-results.csv /www/speedtest-wg-results.csv
 
 rm -f /tmp/speedtest-bb.lock /tmp/speedtest-wg.lock /tmp/speedtest.lock \
-      /tmp/speedtest-bb.child /tmp/speedtest-wg.child
+      /tmp/speedtest-bb.child /tmp/speedtest-wg.child /tmp/speedtest.child /tmp/speedtest.stream
 
 /etc/init.d/rpcd reload 2>/dev/null || true
+
+# Put the scheduled test (if one is configured) back into the crontab.
+/root/website/speedtest-schedule.sh || true
 
 echo ""
 echo "======================================================"
 echo " luci-app-speedtest @VERSION@ installed"
 echo " Open: LuCI -> Status -> Speedtest"
+echo " Upgrading? Log out of LuCI and back in first, so your"
+echo " session picks up the new permissions."
 echo ""
 echo " Settings: /etc/speedtest.conf (server IDs, timeouts,"
 echo " retention). Your edits are preserved across upgrades."

@@ -1,1099 +1,849 @@
 'use strict';
 'require view';
-
 'require poll';
+'require ui';
+'require speedtest.api as api';
 
-// ── Inject Chart.js from CDN (once) ──────────────────────────────────────
-// Locating the LuCI session id.
-//
-// LuCI's sysauth cookie is scoped to Path=/cgi-bin/luci and marked HttpOnly,
-// so it is neither sent to sibling CGI scripts nor readable from JS. The page
-// env is the only source available to us. L.session.getID() is the documented
-// accessor; it returns 32 zeros when not logged in.
-function sessionId() {
-  var sid = '';
-  try {
-    if (typeof L !== 'undefined' && L.session && L.session.getID) sid = L.session.getID();
-  } catch (e) {}
-  if (!sid) {
-    try {
-      if (typeof L !== 'undefined' && L.env && L.env.sessionid) sid = L.env.sessionid;
-    } catch (e) {}
-  }
-  return /^[a-fA-F0-9]{32}$/.test(sid || '') ? sid : '';
-}
-
-// Getting the token to the CGI.
-//
-// uhttpd exports only a fixed whitelist of headers to CGI processes, so a
-// custom header (X-LuCI-Session, which an earlier revision used) is dropped
-// ever runs. Authorization and Cookie are both on that whitelist, so the token
-// goes through those two. SameSite=Strict on the cookie, and the preflight
-// requirement on Authorization, preserve the CSRF protection.
-function publishSession() {
-  var sid = sessionId();
-  if (!sid) return '';
-  try {
-    document.cookie = 'st_sid=' + sid + '; path=/cgi-bin; SameSite=Strict'
-      + (window.location && window.location.protocol === 'https:' ? '; Secure' : '');
-  } catch (e) {}
-  return sid;
-}
-
-function stFetchOpts(method) {
-  var sid = publishSession();
-  var opts = {
-    method: method || 'GET',
-    cache: 'no-store',
-    credentials: 'same-origin'
-  };
-  if (sid) opts.headers = { 'Authorization': 'Bearer ' + sid };
-  return opts;
-}
-
+// Bundled copy only. Falling back to a CDN would run third-party script inside
+// an authenticated router page, and the file always ships with the package.
+var chartJsPromise = null;
 function loadChartJs() {
   if (window.Chart) return Promise.resolve();
-
-  // Local copy first: a connectivity dashboard must still render its charts
-  // when the WAN or the VPN is down, which is precisely when it gets opened.
-  // The CDN is only a fallback for installs where the bundled file was
-  // stripped to save flash.
-  var SOURCES = [
-    (typeof L !== 'undefined' && L.resource)
-      ? L.resource('speedtest/chart.umd.min.js')
-      : '/luci-static/resources/speedtest/chart.umd.min.js',
-    'https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js'
-  ];
-
-  function chartFailed() {
-    document.querySelectorAll('.st-chart-wrap').forEach(function(el) {
-      el.style.display = 'flex';
-      el.style.alignItems = 'center';
-      el.style.justifyContent = 'center';
-      el.innerHTML = '<span style="font-family:JetBrains Mono,monospace;font-size:0.72rem;color:var(--st-muted)">\u26a0 Chart.js unavailable</span>';
-    });
-  }
-
-  return new Promise(function(resolve, reject) {
-    var existing = document.getElementById('st-chartjs');
-    if (existing) {
-      // Another view instance is already loading it - wait, but not forever.
-      var tries = 0;
-      var t = setInterval(function() {
-        if (window.Chart) { clearInterval(t); resolve(); }
-        else if (++tries > 125) { clearInterval(t); chartFailed(); reject(new Error('Chart.js load timed out')); }
-      }, 80);
-      return;
-    }
-
-    function attempt(i) {
-      if (i >= SOURCES.length) { chartFailed(); reject(new Error('Chart.js unavailable')); return; }
-      var s = document.createElement('script');
-      s.id = 'st-chartjs';
-      s.src = SOURCES[i];
-      s.onload = function() { resolve(); };
-      s.onerror = function() { s.remove(); attempt(i + 1); };
-      document.head.appendChild(s);
-    }
-    attempt(0);
+  if (chartJsPromise) return chartJsPromise;
+  chartJsPromise = new Promise(function(resolve, reject) {
+    var s = document.createElement('script');
+    s.src = L.resource('speedtest/chart.umd.min.js');
+    s.onload = resolve;
+    s.onerror = function() {
+      s.remove();
+      chartJsPromise = null;
+      reject(new Error('Chart.js unavailable'));
+    };
+    document.head.appendChild(s);
   });
+  return chartJsPromise;
 }
 
 // ── CSS ───────────────────────────────────────────────────────────────────
-document.head.append(Object.assign(document.createElement('style'), { textContent: `
-  /* ── Speedtest theme tokens ──────────────────────────────────── */
-  :root {
-    --st-surface: rgba(0,0,0,0.04);
-    --st-border:  rgba(0,0,0,0.13);
-    --st-green:   #00a355;
-    --st-blue:    #1a5fd6;
-    --st-orange:  #cc5200;
-    --st-purple:  #8a00c8;
-    --st-muted:   #64748b;
-    --st-text:    #111827;
-    --st-subtext: #4b5573;
-    --st-thead:   rgba(0,0,0,0.05);
-    --st-row-hover: rgba(0,0,0,0.04);
-    --st-modal-bg:  rgba(240,244,249,0.92);
-    --st-modal-box-bg: #ffffff;
-    --st-si-bg:  #e8f0ff; --st-si-bd: #93b4f5; --st-si-tx: #1a5fd6;
-    --st-so-bg:  #e8fff2; --st-so-bd: #6ed4a0; --st-so-tx: #00a355;
-    --st-se-bg:  #fff0f0; --st-se-bd: #f5a0a0; --st-se-tx: #c42b2b;
-  }
-  :root[data-darkmode="true"],
-  :root[data-st-dark="true"] {
-    --st-surface: rgba(255,255,255,0.04);
-    --st-border:  rgba(255,255,255,0.10);
-    --st-green:   #00e676;
-    --st-blue:    #2979ff;
-    --st-orange:  #ff9100;
-    --st-purple:  #d500f9;
-    --st-muted:   #8794ab;
-    --st-text:    #e2e8f0;
-    --st-subtext: #a8b3c7;
-    --st-thead:   rgba(0,0,0,0.25);
-    --st-row-hover: rgba(255,255,255,0.04);
-    --st-modal-bg:  rgba(10,12,16,0.92);
-    --st-modal-box-bg: #161b27;
-    --st-si-bg:  #0a1628; --st-si-bd: #1e3a6e; --st-si-tx: #63a0f5;
-    --st-so-bg:  #071a0f; --st-so-bd: #1a4d2e; --st-so-tx: #00e676;
-    --st-se-bg:  #1a0a0a; --st-se-bd: #5c1a1a; --st-se-tx: #f66;
-  }
-
-  /* ── Layout ──────────────────────────────────────────────────── */
-  .st-root { font-family: 'Space Grotesk', 'Inter', sans-serif; padding-top: 1rem; }
-
-  /* Header band: what this is, and how fresh the numbers are. */
-  .st-head {
-    /* Defensive: themes style their own page chrome, and anything we inherit
-       here would sit on top of the button row. */
-    position: static; width: auto; background: none; box-shadow: none;
-    display: flex; align-items: center; gap: 0.6rem;
-    padding-bottom: 0.7rem; margin-bottom: 1rem;
-    border-bottom: 1px solid var(--st-border);
-    flex-wrap: wrap;
-  }
-  .st-title {
-    margin: 0; padding: 0; border: 0; background: none;
-    font-size: 1.15rem; font-weight: 600; letter-spacing: -0.01em;
-    color: var(--st-text); line-height: 1.2;
-    font-family: 'Space Grotesk', 'Inter', sans-serif; text-transform: none;
-  }
-  .st-logo { width: 26px; height: 26px; flex: none; fill: none;
-    stroke-linecap: round; }
-  .st-logo-track  { stroke: var(--st-muted); stroke-width: 2.4; opacity: 0.4; }
-  .st-logo-arc    { stroke: var(--st-green); stroke-width: 2.4; }
-  .st-logo-needle { stroke: var(--st-text);  stroke-width: 2; }
-  .st-logo-hub    { fill: var(--st-text); stroke: none; }
-
-  .st-toolbar {
-    display: flex; align-items: center; gap: 0.6rem;
-    margin-bottom: 1.25rem; flex-wrap: wrap;
-  }
-  .st-last { font-size: 0.72rem; color: var(--st-subtext);
-    font-family: 'JetBrains Mono', monospace; }
-  .st-head .st-last:not(#wg-last) { margin-left: auto; }
-
-  /* buttons */
-  .st-btn {
-    display: inline-flex; align-items: center; gap: 0.45rem;
-    font-family: 'JetBrains Mono', monospace; font-size: 0.78rem;
-    font-weight: 600; letter-spacing: 0.8px;
-    padding: 0.48rem 1rem; border-radius: 6px; cursor: pointer;
-    transition: background 0.15s, color 0.15s; background: transparent;
-  }
-  .st-btn:disabled { border-color: var(--st-muted) !important; color: var(--st-muted) !important; cursor: not-allowed; }
-  .st-btn-run  { border: 1px solid var(--st-green);  color: var(--st-green); }
-  .st-btn-run:hover:not(:disabled)  { background: var(--st-green);  color: #000; }
-  .st-btn-wg   { border: 1px solid #7c3aed; color: #a78bfa; }
-  .st-btn-wg:hover:not(:disabled)   { background: #7c3aed; color: #fff; }
-  .st-btn-clr  { border: 1px solid #f44336; color: #f44336; }
-  .st-btn-clr:hover:not(:disabled)  { background: #f44336; color: #fff; }
-
-  /* progress ring */
-  .st-ring { width: 22px; height: 22px; flex-shrink: 0; }
-  .st-ring circle { fill:none; stroke-width:3; stroke-linecap:round; transform-origin:center; }
-  .st-ring .st-ring-track { stroke: var(--st-border); }
-  .st-ring .st-ring-fill  { stroke-dasharray:60; stroke-dashoffset:60; transform:rotate(-90deg); transition:stroke-dashoffset .8s ease,stroke .5s; }
-
-  /* status bar */
-  #st-status { display:none; font-family:'JetBrains Mono',monospace; font-size:0.78rem;
-    padding:0.65rem 1rem; border-radius:7px; margin-bottom:1rem; border:1px solid; }
-  #st-status.info    { background:var(--st-si-bg); border-color:var(--st-si-bd); color:var(--st-si-tx); }
-  #st-status.success { background:var(--st-so-bg); border-color:var(--st-so-bd); color:var(--st-so-tx); }
-  #st-status.error   { background:var(--st-se-bg); border-color:var(--st-se-bd); color:var(--st-se-tx); }
-
-  /* stat cards */
-  .st-cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(115px,1fr));
-    gap:0.4rem; margin-bottom:0.5rem; }
-  .st-card { background:var(--st-surface); border:1px solid var(--st-border);
-    border-radius:10px; padding:0.6rem 0.85rem; }
-  .st-card .st-lbl { font-size:0.6rem; text-transform:uppercase; letter-spacing:1.5px;
-    color:var(--st-subtext); margin-bottom:0.2rem; }
-  .st-card .st-val { font-family:'JetBrains Mono',monospace; font-size:0.95rem;
-    font-weight:700; line-height:1; }
-  .st-card .st-unit { font-size:0.72rem; font-weight:400; color:var(--st-subtext); margin-left:2px; }
-  .st-card.st-dl .st-val { color:var(--st-green); }
-  .st-card.st-ul .st-val { color:var(--st-blue);  }
-  .st-card.st-lat .st-val { color:var(--st-orange); }
-  .st-card.st-jit .st-val { color:var(--st-purple); }
-  .st-card.st-srv { grid-column:1/-1; display:flex; align-items:center;
-    gap:1rem; padding:0.38rem 0.85rem; }
-  .st-card.st-srv .st-val { font-size:0.9rem; color:var(--st-text);
-    white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-
-  /* chart sections */
-  .st-chart-sec { background:var(--st-surface); border:1px solid var(--st-border);
-    border-radius:12px; padding:0.5rem 0.75rem; margin-bottom:0.5rem; }
-  .st-chart-sec h3 { font-size:0.6rem; text-transform:uppercase; letter-spacing:2px;
-    color:var(--st-subtext); margin:0; font-weight:600; }
-  .st-chart-hd { display:flex; align-items:baseline; justify-content:space-between;
-    gap:0.75rem; margin:0 0 0.3rem; flex-wrap:wrap; }
-  .st-lg { display:flex; align-items:center; gap:0.7rem; flex-wrap:wrap; }
-  .st-lg-item { display:inline-flex; align-items:center; gap:0.3rem;
-    font-family:'JetBrains Mono',monospace; font-size:0.62rem;
-    color:var(--st-subtext); white-space:nowrap; }
-  .st-lg-item i { width:9px; height:9px; border-radius:2px; flex:none; }
-  .st-chart-wrap { position:relative; height:100px; }
-  .st-chart-row { display:grid; grid-template-columns:1fr 1fr; gap:0.5rem; margin-bottom:0.5rem; }
-  .st-chart-row .st-chart-sec { margin-bottom:0; }
-  @media(max-width:640px){ .st-chart-row { grid-template-columns:1fr; } }
-
-  /* results table */
-  .st-results-sec { background:var(--st-surface); border:1px solid var(--st-border);
-    border-radius:12px; margin-bottom:1.25rem; overflow:hidden; }
-  .st-toggle { width:100%; background:none; border:none; color:var(--st-subtext);
-    font-family:'JetBrains Mono',monospace; font-size:0.7rem; text-transform:uppercase;
-    letter-spacing:2px; padding:1rem 1.4rem; text-align:left; cursor:pointer;
-    display:flex; align-items:center; gap:0.5rem; transition:color 0.15s; }
-  .st-toggle:hover { color:var(--st-text); }
-  .st-toggle .st-arr { margin-left:auto; transition:transform 0.2s; font-size:0.62rem; }
-  .st-toggle.open .st-arr { transform:rotate(180deg); }
-  .st-results-body { display:none; overflow-x:auto; border-top:1px solid var(--st-border); }
-  .st-scroll-hint { display:none; font-family:'JetBrains Mono',monospace;
-    font-size:0.6rem; color:var(--st-muted); text-align:right;
-    padding:0.3rem 0.75rem 0; letter-spacing:0.5px; }
-  @media(max-width:600px){ .st-scroll-hint { display:block; } }
-  .st-results-body.open { display:block; }
-  table.st { width:100%; border-collapse:collapse;
-    font-family:'JetBrains Mono',monospace; font-size:0.72rem; }
-  table.st thead th { background:var(--st-thead); color:var(--st-subtext);
-    text-transform:uppercase; letter-spacing:1px; font-size:0.62rem;
-    padding:0.55rem 0.9rem; text-align:left; white-space:nowrap;
-    border-bottom:1px solid var(--st-border); }
-  .st-sort-btns { display:inline-flex; flex-direction:column; gap:0; margin-left:3px; vertical-align:middle; }
-  .st-sort-btn { background:none; border:none; color:var(--st-muted); font-size:0.52rem;
-    cursor:pointer; padding:0 1px; line-height:1.1; transition:color 0.1s; }
-  .st-sort-btn:hover { color:var(--st-text); }
-  .st-sort-btn.active { color:var(--st-green); }
-  table.st tbody tr { border-bottom:1px solid var(--st-border); transition:background 0.1s; }
-  table.st tbody tr:last-child { border-bottom:none; }
-  table.st tbody tr:hover { background:var(--st-row-hover); }
-  table.st tbody tr.st-row-err { opacity:0.4; }
-  table.st tbody td { padding:0.5rem 0.9rem; white-space:nowrap; color:var(--st-text); }
-  td.st-dl  { color:var(--st-green);  }
-  td.st-ul  { color:var(--st-blue);   }
-  td.st-lat { color:var(--st-orange); }
-  td.st-jit { color:var(--st-purple); }
-  td.st-lwarn { color:var(--st-orange); }
-  td.st-lbad  { color:#f44336; }
-
-  /* error banner */
-  #st-error { display:none; background:var(--st-se-bg); border:1px solid var(--st-se-bd);
-    color:var(--st-se-tx); border-radius:8px; padding:0.8rem 1.1rem;
-    font-family:'JetBrains Mono',monospace; font-size:0.78rem; margin-bottom:1.25rem; }
-
-  /* WG divider */
-  .st-wg-hdr { border-top:1px solid var(--st-border); margin:2rem 0 1.25rem; padding-top:1.25rem; }
-  .st-wg-hdr h3 { font-family:'JetBrains Mono',monospace; font-size:0.82rem;
-    color:#a78bfa; letter-spacing:2px; text-transform:uppercase; margin:0; }
-
-  /* clear modal */
-  #st-modal { display:none; position:fixed; inset:0; background:var(--st-modal-bg);
-    backdrop-filter:blur(4px); z-index:9999; align-items:center; justify-content:center; }
-  #st-modal.visible { display:flex; }
-  .st-modal-box { background-color: var(--st-modal-box-bg); border:1px solid var(--st-border);
-    border-radius:12px; padding:1.6rem 1.85rem; text-align:center; width:300px; max-width:94vw; }
-  .st-modal-box h4 { font-family:'JetBrains Mono',monospace; font-size:0.88rem;
-    font-weight:700; margin:0 0 0.4rem; color:var(--st-text); }
-  .st-modal-box p  { font-size:0.8rem; color:var(--st-subtext); margin-bottom:1.1rem; }
-  .st-modal-opts { display:flex; flex-direction:column; gap:0.55rem; }
-  .st-modal-opt { background:transparent; border:1px solid var(--st-border); color:var(--st-text);
-    font-family:'JetBrains Mono',monospace; font-size:0.76rem;
-    padding:0.55rem 0.9rem; border-radius:6px; cursor:pointer;
-    transition:background 0.15s, border-color 0.15s; text-align:left; }
-  .st-modal-opt:hover { background:var(--st-row-hover); border-color:var(--st-muted); }
-  .st-modal-opt.st-danger { background:transparent; border-color:rgba(244,67,54,0.4); color:#f66; }
-  .st-modal-opt.st-danger:hover { background:var(--st-se-bg); border-color:#f44336; }
-  .st-modal-opt.st-cancel { background:transparent; color:var(--st-subtext); }
-
-  /* ── Mobile optimisations ────────────────────────────────────── */
-  @media (max-width: 600px) {
-
-    /* Toolbar */
-    .st-toolbar { gap: 0.35rem; }
-    .st-btn {
-      flex: 1 1 calc(50% - 0.35rem);
-      justify-content: center;
-      font-size: 0.7rem;
-      padding: 0.48rem 0.4rem;
-    }
-    .st-btn-clr { flex: 0 0 auto; }
-    .st-last { margin-left: 0; font-size: 0.65rem; width: 100%; text-align: right; }
-
-    /* Stat cards: 2-column grid */
-    .st-cards { grid-template-columns: repeat(2, 1fr); }
-    .st-card.st-srv { grid-column: 1 / -1; }
-    .st-card .st-val { font-size: 0.85rem; }
-    .st-card .st-lbl { font-size: 0.57rem; }
-
-    /* Charts */
-    .st-chart-wrap { height: 108px; }
-
-    /* Results table — force proper table display, override LuCI responsive CSS */
-    .st-results-body { overflow-x: auto !important; -webkit-overflow-scrolling: touch; }
-    table.st           { display: table !important; width: auto !important; min-width: 640px; font-size: 0.67rem; }
-    table.st thead     { display: table-header-group !important; }
-    table.st tbody     { display: table-row-group !important; }
-    table.st tr        { display: table-row !important; }
-    table.st th,
-    table.st td        { display: table-cell !important; white-space: nowrap; }
-    table.st thead th  { padding: 0.4rem 0.5rem; font-size: 0.57rem; }
-    table.st tbody td  { padding: 0.4rem 0.5rem; }
-    /* Sticky # column */
-    table.st th:first-child,
-    table.st td:first-child {
-      position: sticky; left: 0; z-index: 1;
-      background: var(--st-surface);
-      border-right: 1px solid var(--st-border);
-    }
-
-    /* WG header */
-    .st-wg-hdr { margin-top: 1.25rem; }
-
-    /* Status bar */
-    #st-status { font-size: 0.72rem; padding: 0.55rem 0.8rem; }
-  }
-` }));
-
-// ── Helpers ───────────────────────────────────────────────────────────────
-function escHtml(s) {
-  return String(s)
-    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
-    .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
-}
-function safeHref(url) {
-  // Only allow https:// speedtest.net result URLs
-  return (url && /^https:\/\/www\.speedtest\.net\/result\//.test(url)) ? url : null;
-}
-
-// Server name cleanup — strip trailing " – City" duplicate appended by some Ookla servers
-var SVR_NAME_RE = /^(.*)\s[-\u2013\u2014]\s(.*)\s[-\u2013\u2014]\s\2$/;
-
-function parseCsvLine(line) {
-  // Quoted-field CSV parser — handles commas inside quoted fields
-  var fields = [], cur = '', inQ = false;
-  for (var i = 0; i < line.length; i++) {
-    var ch = line[i];
-    if (ch === '"') { inQ = !inQ; }
-    else if (ch === ',' && !inQ) { fields.push(cur); cur = ''; }
-    else { cur += ch; }
-  }
-  fields.push(cur);
-  return fields;
-}
-function parseCsv(text) {
-  if (!text) return [];
-  return text.trim().split('\n').slice(1)
-    .map(function(l) { return parseCsvLine(l); })
-    .filter(function(p) { return p.length >= 7; });
-}
-
-// Theme detection.
+// Rendered inside the view tree, so it disappears with the page.
 //
-// data-darkmode is set by some LuCI themes but by no means all - the stock
-// OpenWrt dark theme doesn't set it, which previously left the light palette
-// (near-black text) rendering on a dark background. So fall back to measuring
-// the page's actual background luminance, which works whatever the theme does,
-// and only then to the OS preference.
-function stIsDark() {
-  var flag = document.documentElement.getAttribute('data-darkmode');
-  if (flag === 'true') return true;
-  if (flag === 'false') return false;
+// Cards, buttons, tables, alerts and dialogs are stock LuCI classes and are
+// drawn by the theme. This sheet only lays out what LuCI has no widget for.
+// Colours come from the --*-color-* names LuCI themes export; the literals are
+// fallbacks for older themes that export none, picked by .st-dark.
+var CSS = `
+.st-root {
+  container-type: inline-size;
+  --st-text:   var(--text-color-high, #1f2328);
+  --st-dim:    var(--text-color-medium, #57606a);
+  --st-inset:  var(--background-color-low, #f6f8fa);
+  --st-line:   var(--border-color-medium, #d0d7de);
+  --st-hair:   var(--border-color-low, #e4e8ec);
+  --st-panel:  var(--background-color-high, #ffffff);
+  --st-accent: var(--primary-color-high, #0969da);
+  --st-dl:     var(--success-color-high, #197c36);
+  --st-ul:     var(--primary-color-high, #0969da);
+  --st-lat:    var(--warn-color-high, #946300);
+  --st-bad:    var(--error-color-high, #cf222e);
+  --st-jit:    #8250df;
+  --st-r: 8px;
+}
+.st-root.st-dark {
+  --st-text:   var(--text-color-high, #d5dde6);
+  --st-dim:    var(--text-color-medium, #9aa6b4);
+  --st-inset:  var(--background-color-low, #2d333b);
+  --st-line:   var(--border-color-medium, #444c56);
+  --st-hair:   var(--border-color-low, #363d46);
+  --st-panel:  var(--background-color-high, #22272e);
+  --st-accent: var(--primary-color-high, #569df5);
+  --st-dl:     var(--success-color-high, #5aad5d);
+  --st-ul:     var(--primary-color-high, #569df5);
+  --st-lat:    var(--warn-color-high, #c79128);
+  --st-bad:    var(--error-color-high, #ea7a74);
+  --st-jit:    #b48cf2;
+}
+/* No purple in the export set: mix one, so it follows the palette too. */
+@supports (color: color-mix(in oklch, red, blue)) {
+  .st-root, .st-root.st-dark { --st-jit: color-mix(in oklch, var(--st-ul), var(--st-bad)); }
+}
 
-  var el = document.body || document.documentElement;
-  while (el) {
-    var bg = window.getComputedStyle(el).backgroundColor || '';
-    var m = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/.exec(bg);
-    if (m && (m[4] === undefined || parseFloat(m[4]) > 0.1)) {
-      // Rec. 709 luma; good enough to tell light from dark.
-      var luma = (0.2126 * +m[1] + 0.7152 * +m[2] + 0.0722 * +m[3]) / 255;
-      return luma < 0.5;
-    }
-    el = el.parentElement;
+/* Only when the theme does not draw .cbi-section as a card itself. */
+.st-root.st-bare .st-sec {
+  background: var(--st-panel); border: 1px solid var(--st-line);
+  border-radius: 10px; padding: 16px; margin: 0 0 16px;
+}
+
+.st-hd { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.st-hd-txt { flex: 1 1 14rem; min-width: 0; }
+.st-hd-txt h3 { margin: 0; padding: 0; border: 0; }
+.st-sub { color: var(--st-dim); margin-top: 3px; overflow-wrap: anywhere; }
+.st-hd .cbi-button { margin: 0; min-width: 9.5rem; font-variant-numeric: tabular-nums; }
+
+.st-bar { height: 4px; border-radius: 4px; background: var(--st-inset); overflow: hidden; margin: 0 0 14px; }
+.st-bar[hidden], .st-tiles[hidden], .st-msg[hidden], .st-empty[hidden], .st-body[hidden] { display: none; }
+.st-bar-fill { height: 100%; width: 100%; background: var(--st-accent); border-radius: inherit;
+  transform: scaleX(0); transform-origin: left; transition: transform 1s linear; }
+.st-msg.alert-message { margin: 0 0 14px; }
+
+.st-tiles { display: grid; grid-template-columns: 1.5fr 1.5fr 1fr 1fr 1fr; gap: 10px; }
+.st-tile { background: var(--st-inset); border-radius: var(--st-r); padding: 12px 14px; min-width: 0; }
+.st-lbl { display: flex; align-items: center; gap: 7px; color: var(--st-dim); }
+.st-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--st-c); }
+.st-val { color: var(--st-text); font-size: 1.35rem; font-weight: 700; line-height: 1.2;
+  margin: 5px 0 3px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.st-tile.st-big .st-val { font-size: 1.95rem; letter-spacing: -.02em; }
+.st-unit { font-size: .8rem; font-weight: 500; color: var(--st-dim); margin-left: 4px; letter-spacing: 0; }
+.st-rng { color: var(--st-dim); font-size: .92em; font-variant-numeric: tabular-nums; }
+
+.st-running .st-val, .st-running .st-rng { opacity: .4; }
+.st-running .st-tile.st-live .st-val, .st-running .st-tile.st-live .st-rng,
+.st-running .st-tile.st-done .st-val { opacity: 1; }
+.st-tile.st-live { box-shadow: inset 0 0 0 1px var(--st-c); }
+.st-tile.st-live .st-dot { animation: st-pulse 1.2s ease-in-out infinite; }
+@keyframes st-pulse { 50% { transform: scale(1.7); opacity: .5; } }
+
+.st-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 20px 24px; margin-top: 20px; }
+.st-chart { min-width: 0; }
+.st-chart.st-wide { grid-column: 1 / -1; }
+.st-chart-hd { display: flex; justify-content: space-between; gap: 4px 14px; flex-wrap: wrap; margin-bottom: 8px; }
+.st-chart-t { color: var(--st-text); font-weight: 600; }
+.st-key { display: inline-flex; align-items: center; gap: 6px; color: var(--st-dim); margin-left: 14px; }
+.st-cv { position: relative; height: 130px; }
+.st-wide .st-cv { height: 210px; }
+
+.st-res { margin-top: 18px; border-top: 1px solid var(--st-hair); padding-top: 12px; }
+.st-res-hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.st-res-hd .cbi-button { margin: 0; }
+.st-toggle { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 9px;
+  color: var(--st-text); font-weight: 600; padding: 4px 2px; }
+.st-toggle:focus-visible, .st-sort:focus-visible { outline: 2px solid var(--st-accent); outline-offset: 2px; border-radius: 4px; }
+.st-toggle::before { content: ""; width: 6px; height: 6px; border: solid var(--st-dim); border-width: 0 2px 2px 0;
+  transform: rotate(-45deg); transition: transform .2s; }
+.st-toggle[aria-expanded="true"]::before { transform: rotate(45deg); }
+.st-count { color: var(--st-dim); font-weight: 400; }
+.st-scroll { overflow: auto; max-height: 27rem; margin-top: 10px; border: 1px solid var(--st-line); border-radius: var(--st-r); }
+.st-scroll[hidden] { display: none; }
+.st-scroll .st-table { display: table; width: 100%; margin: 0; border: 0; border-radius: 0; }
+.st-table .tr { display: table-row; }
+.st-table .th, .st-table .td { display: table-cell; white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+.st-table .st-l { text-align: left; }
+.st-table .td.st-srv { white-space: normal; min-width: 13rem; }
+.st-table .tr.table-titles .th { position: sticky; top: 0; z-index: 1; background: var(--st-inset); border-radius: 0; }
+.st-table .tr:last-child .td { border-radius: 0; }
+.st-table .tr.st-err .td { color: var(--st-dim); }
+.st-table .st-fail { color: var(--st-bad); }
+.st-table .st-warn { color: var(--st-lat); }
+.st-sort { all: unset; cursor: pointer; }
+.st-l > .st-sort::after, .th:not(.st-l) > .st-sort::before { content: "\\2193"; margin: 0 5px; opacity: 0; }
+.st-table .st-sort:hover::after, .st-table .th > .st-sort:hover::before { opacity: .45; }
+.st-sort.st-on { color: var(--st-text); }
+.st-table .st-sort.st-on::after, .st-table .th > .st-sort.st-on::before { opacity: 1; }
+.st-l > .st-sort.st-asc::after, .th:not(.st-l) > .st-sort.st-asc::before { content: "\\2191"; }
+.st-empty { color: var(--st-dim); padding: 26px 16px; text-align: center; background: var(--st-inset); border-radius: var(--st-r); }
+
+@container (max-width: 760px) {
+  .st-tiles { grid-template-columns: repeat(6, 1fr); }
+  .st-tile { grid-column: span 2; }
+  .st-tile.st-big { grid-column: span 3; }
+}
+@container (max-width: 560px) {
+  .st-charts { grid-template-columns: 1fr; }
+  .st-wide .st-cv { height: 170px; }
+  .st-tiles { gap: 8px; }
+  .st-tile { padding: 10px; }
+  .st-tile.st-big .st-val { font-size: 1.45rem; }
+  .st-val { font-size: 1.05rem; }
+  .st-unit { font-size: .72rem; margin-left: 3px; }
+  .st-tile:not(.st-big) .st-rng { display: none; }
+  .st-hd .cbi-button { flex: 1 1 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-bar-fill, .st-toggle::before { transition: none; }
+  .st-tile.st-live .st-dot { animation: none; }
+}
+`;
+
+// ── Data ──────────────────────────────────────────────────────────────────
+// CSV columns, as written by speedtest-log.sh.
+var TIME = 0, SERVER = 1, LAT = 2, JIT = 3, LOSS = 4, DL = 5, UL = 6, URL_ = 7;
+
+// Some Ookla servers repeat the city: "Name - City - City".
+var SVR_NAME_RE = /^(.*)\s[-\u2013\u2014]\s(.*)\s[-\u2013\u2014]\s\2$/;
+var FAIL_RE = /^(ERROR|TIMEOUT)/;
+
+function safeHref(url) {
+  return /^https:\/\/www\.speedtest\.net\/result\/[\w\/.-]+$/.test(url || '') ? url : null;
+}
+function serverName(p) { return (p[SERVER] || '').replace(SVR_NAME_RE, '$1 - $2'); }
+function isFail(p) { return FAIL_RE.test(p[SERVER]); }
+function num(v) { var n = parseFloat(v); return isNaN(n) ? null : n; }
+
+// speedtest-log.sh folds commas out of server names, so no quoting is needed.
+function parseCsv(text) {
+  return (text || '').trim().split('\n').slice(1)
+    .map(function(l) { return l.trim().split(','); })
+    .filter(function(p) { return p.length >= 7; })
+    .sort(function(a, b) { return a[TIME] < b[TIME] ? -1 : a[TIME] > b[TIME] ? 1 : 0; });
+}
+
+// Identifies the newest row. Comparing row counts does not work: once the file
+// reaches MAX_ROWS every new result also trims an old one.
+function newestKey(rows) { return rows.length ? rows[rows.length - 1].join(',') : ''; }
+
+// Timestamps are the router's local time, which need not be the browser's
+// zone, so they are reformatted as text and never turned into "x hours ago".
+var MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function fmtDay(ts)  { return (+ts.slice(8, 10)) + ' ' + (MONTHS[+ts.slice(5, 7) - 1] || '?'); }
+function fmtWhen(ts) { return fmtDay(ts) + ', ' + ts.slice(11, 16); }
+
+function fmtNum(v, digits) {
+  if (v === null || v === undefined) return '\u2014';
+  return v.toFixed(digits);
+}
+function speedDigits(v) { return v >= 100 ? 0 : 1; }
+
+// ── Theme ─────────────────────────────────────────────────────────────────
+// Only used to pick fallbacks for themes that export no colours.
+function isDark() {
+  var d = document.documentElement.dataset;
+  if (d.darkmode) return d.darkmode === 'true';
+  if (d.theme)    return d.theme === 'dark';
+  if (d.bsTheme)  return d.bsTheme === 'dark';
+  for (var el = document.body; el; el = el.parentElement) {
+    var m = getComputedStyle(el).backgroundColor.match(/[\d.]+/g);
+    if (m && m.length >= 3 && (m[3] === undefined || +m[3] > 0.1))
+      return (0.2126 * m[0] + 0.7152 * m[1] + 0.0722 * m[2]) / 255 < 0.5;
   }
+  return false;
+}
 
-  try {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches;
-  } catch (e) {
-    return false;
+// Chart.js needs concrete colours, and themes may hand back oklch() or
+// color-mix(). Painting one pixel turns any of them into plain rgb.
+var pixel = null;
+function resolveColors(root) {
+  if (!pixel) {
+    var cv = document.createElement('canvas');
+    cv.width = cv.height = 1;
+    pixel = cv.getContext('2d', { willReadFrequently: true });
   }
-}
-
-// Publish the result so the stylesheet can key off it.
-function stApplyTheme() {
-  document.documentElement.setAttribute('data-st-dark', stIsDark() ? 'true' : 'false');
-}
-
-function isDark() { return stIsDark(); }
-
-function chartColors() {
-  var dark = isDark();
-  return {
-    grid:   dark ? 'rgba(30,37,51,0.9)'  : 'rgba(220,226,240,0.9)',
-    tick:   dark ? '#8794ab' : '#4b5573',
-    legend: dark ? '#a0aec0' : '#4b5573',
-    tip_bg: dark ? '#10141c' : '#ffffff',
-    tip_bd: dark ? '#1e2533' : '#dde2ee',
-  };
-}
-
-var CIRCUMFERENCE = 60;
-var PHASES = [
-  { label:'DOWNLOAD', color:'#00e676' },
-  { label:'UPLOAD',   color:'#2979ff' }
-];
-var _progressIntervals = {};
-
-function startProgress(totalSecs, btnId) {
-  var isWg   = btnId === 'st-wg-btn';
-  var fillId = isWg ? 'st-wg-ring-fill' : 'st-ring-fill';
-  var ringId = isWg ? 'st-wg-ring'      : 'st-ring';
-  var phId   = isWg ? 'st-wg-phase'     : 'st-phase';
-  var tmId   = isWg ? 'st-wg-timer'     : 'st-timer';
-  var lbId   = isWg ? 'st-wg-lbl'       : 'st-lbl';
-  var fill   = document.getElementById(fillId);
-  var ring   = document.getElementById(ringId);
-  var phEl   = document.getElementById(phId);
-  var tmEl   = document.getElementById(tmId);
-  var lbEl   = document.getElementById(lbId);
-  if (!fill) return;
-  ring.style.display = 'inline-flex'; phEl.style.display = 'inline';
-  tmEl.style.display = 'inline'; lbEl.style.display = 'none';
-  fill.style.strokeDashoffset = CIRCUMFERENCE;
-  var phDur = totalSecs / 2, phIdx = 0, elapsed = 0;
-  function setPhase(i) { phIdx=i; elapsed=0; phEl.textContent=PHASES[i].label; fill.style.stroke=PHASES[i].color; }
-  setPhase(0); clearInterval(_progressIntervals[btnId]);
-  _progressIntervals[btnId] = setInterval(function() {
-    elapsed++;
-    var tot = phIdx * phDur + elapsed;
-    fill.style.strokeDashoffset = CIRCUMFERENCE * (1 - Math.min(tot/totalSecs, 0.98));
-    var m = Math.floor(tot/60), s = Math.floor(tot%60);
-    tmEl.textContent = m + ':' + String(s).padStart(2,'0');
-    if (elapsed >= phDur && phIdx < 1) setPhase(1);
-  }, 1000);
-}
-
-function stopProgress(btnId) {
-  clearInterval(_progressIntervals[btnId]); delete _progressIntervals[btnId];
-  var isWg   = btnId === 'st-wg-btn';
-  var fillId = isWg ? 'st-wg-ring-fill' : 'st-ring-fill';
-  var ringId = isWg ? 'st-wg-ring'      : 'st-ring';
-  var phId   = isWg ? 'st-wg-phase'     : 'st-phase';
-  var tmId   = isWg ? 'st-wg-timer'     : 'st-timer';
-  var lbId   = isWg ? 'st-wg-lbl'       : 'st-lbl';
-  var fill = document.getElementById(fillId);
-  var ring = document.getElementById(ringId);
-  var phEl = document.getElementById(phId);
-  var tmEl = document.getElementById(tmId);
-  var lbEl = document.getElementById(lbId);
-  if (!fill) return;
-  phEl.textContent = 'DONE'; fill.style.stroke = '#00e676'; fill.style.strokeDashoffset = 0;
-  setTimeout(function() {
-    ring.style.display = 'none'; phEl.style.display = 'none';
-    tmEl.style.display = 'none'; lbEl.style.display = 'inline';
-  }, 1500);
-}
-
-function setStatus(msg, type) {
-  var bar = document.getElementById('st-status');
-  if (!bar) return;
-  bar.textContent = msg; bar.className = type;
-  bar.style.display = msg ? 'block' : 'none';
-}
-
-function set(id, html){ var el=document.getElementById(id); if(el) el.innerHTML=html; }
-
-// ── Chart factory ─────────────────────────────────────────────────────────
-function makeChart(canvasId, datasets, serverArr, suggestedMax) {
-  var canvas = document.getElementById(canvasId);
-  if (!canvas || !window.Chart) return null;
-  var c = chartColors();
-  var opts = {
-    responsive: true, maintainAspectRatio: false,
-    interaction: { mode:'index', intersect:false },
-    animation: { duration: 350 },
-    plugins: {
-      legend: { display: false },
-      tooltip: {
-        backgroundColor:c.tip_bg, borderColor:c.tip_bd, borderWidth:1,
-        titleColor:'#e2e8f0', bodyColor:'#a0aec0',
-        titleFont:{family:'JetBrains Mono'}, bodyFont:{family:'JetBrains Mono'},
-        callbacks: { footer: function(items) {
-          if (!items.length || !serverArr) return '';
-          var s = serverArr[items[0].dataIndex]; return s ? '⚡ ' + s : '';
-        }}
-      }
-    },
-    scales: {
-      x: { ticks:{ color:c.tick, font:{family:'JetBrains Mono',size:10}, maxRotation:45 }, grid:{ color:c.grid } },
-      y: { ticks:{ color:c.tick, font:{family:'JetBrains Mono',size:10} }, grid:{ color:c.grid }, beginAtZero:true, suggestedMax: suggestedMax || undefined }
-    }
-  };
-  return new Chart(canvas, { type:'line', data:{ labels:[], datasets:datasets }, options:opts });
-}
-
-// ── Row renderer ──────────────────────────────────────────────────────────
-var COL_INDEX = { time:0, dl:5, ul:6, lat:2, jit:3 };
-
-function renderRows(allRows, tbodyId, countId, sortCol, sortDir) {
-  var rows = allRows.slice();
-  var idx  = COL_INDEX[sortCol] || 0;
-  if (sortCol === 'time') {
-    rows.sort(function(a,b){ return sortDir==='desc' ? b[0].localeCompare(a[0]) : a[0].localeCompare(b[0]); });
-  } else {
-    rows.sort(function(a,b){ var av=parseFloat(a[idx])||0, bv=parseFloat(b[idx])||0; return sortDir==='desc' ? bv-av : av-bv; });
-  }
-  var tbody = document.getElementById(tbodyId);
-  if (!tbody) return;
-  var frag = document.createDocumentFragment();
-  rows.forEach(function(p, i) {
-    var isErr  = /^(ERROR|TIMEOUT)/.test(p[1]);
-    var lossN  = parseFloat(p[4]);
-    var lossC  = isNaN(lossN) ? '' : lossN>5 ? 'st-lbad' : lossN>0 ? 'st-lwarn' : '';
-    var tr = document.createElement('tr');
-    if (isErr) tr.className = 'st-row-err';
-    var srvDisplay = (p[1]||'').replace(SVR_NAME_RE, '$1 - $2');
-    var safeUrl = safeHref(p[7]);
-    tr.innerHTML =
-      '<td>'+(i+1)+'</td><td>'+escHtml(p[0])+'</td><td>'+escHtml(srvDisplay)+'</td>'+
-      '<td class="st-dl">'+(isErr?'—':parseFloat(p[5]).toFixed(1)+' Mbps')+'</td>'+
-      '<td class="st-ul">'+(isErr?'—':parseFloat(p[6]).toFixed(1)+' Mbps')+'</td>'+
-      '<td class="st-lat">'+(isErr?'—':parseFloat(p[2]).toFixed(2)+' ms')+'</td>'+
-      '<td class="st-jit">'+(isErr?'—':parseFloat(p[3]).toFixed(2)+' ms')+'</td>'+
-      '<td class="'+(isErr?'':lossC)+'">'+(isErr?'—':(p[4]==='N/A'?'N/A':lossN.toFixed(2)+'%'))+'</td>'+
-      '<td style="text-align:center">'+(!isErr && safeUrl
-        ? '<a href="'+safeUrl+'" target="_blank" rel="noopener noreferrer" title="View on speedtest.net" style="color:var(--st-blue);text-decoration:none;font-size:1rem">📊</a>'
-        : '<span style="color:var(--st-muted)">—</span>')+'</td>';
-    frag.appendChild(tr);
+  var probe = document.createElement('span');
+  root.appendChild(probe);
+  var out = {};
+  ['text','dim','panel','line','hair','dl','ul','lat','jit','bad'].forEach(function(k) {
+    probe.style.color = 'var(--st-' + k + ')';
+    pixel.clearRect(0, 0, 1, 1);
+    pixel.fillStyle = getComputedStyle(probe).color;
+    pixel.fillRect(0, 0, 1, 1);
+    out[k] = Array.prototype.slice.call(pixel.getImageData(0, 0, 1, 1).data, 0, 3).join(',');
   });
-  tbody.innerHTML = '';
-  tbody.appendChild(frag);
-  var cnt = document.getElementById(countId);
-  if (cnt) cnt.textContent = '('+allRows.length+')';
+  probe.remove();
+  return out;
 }
 
-// ── HTML template ─────────────────────────────────────────────────────────
-function buildHtml() {
-  function ring(id) {
-    return '<svg class="st-ring" id="'+id+'" viewBox="0 0 24 24" style="display:none" xmlns="http://www.w3.org/2000/svg">'
-      + '<circle class="st-ring-track" cx="12" cy="12" r="9.5"/>'
-      + '<circle class="st-ring-fill" id="'+id+'-fill" cx="12" cy="12" r="9.5"/>'
-      + '</svg>';
+// ── Sections ──────────────────────────────────────────────────────────────
+var SECTIONS = {
+  bb: {
+    title: 'Broadband', target: 'broadband', query: '', button: 'Run test',
+    estimate: 30, log: '/tmp/speedtest-cgi.log'
+  },
+  wg: {
+    title: 'WireGuard VPN', target: 'vpn', query: '?type=wg', button: 'Run VPN test',
+    estimate: 45, log: '/tmp/speedtest-wg-cgi.log'
   }
-  function sortBtns(prefix, col) {
-    var d = col==='lat'||col==='jit' ? ['asc','desc'] : ['desc','asc'];
-    return '<span class="st-sort-btns">'
-      +'<button class="st-sort-btn '+prefix+'" data-col="'+col+'" data-dir="'+d[0]+'">'+(d[0]==='desc'?'↓':'↑')+'</button>'
-      +'<button class="st-sort-btn '+prefix+'" data-col="'+col+'" data-dir="'+d[1]+'">'+(d[1]==='desc'?'↓':'↑')+'</button>'
-      +'</span>';
-  }
-  // Chart panel. The series legend sits on the title line rather than inside
-  // the canvas: Chart.js reserves roughly a quarter of a 115px panel for it,
-  // which is why the plots looked stranded. Single-series charts get no legend
-  // at all - the panel title already names the series.
-  function chartSec(title, canvasId, series) {
-    var chips = (series || []).map(function(sr) {
-      return '<span class="st-lg-item"><i style="background:' + sr[1] + '"></i>'
-           + escHtml(sr[0]) + '</span>';
-    }).join('');
-    return '<div class="st-chart-sec">'
-      +'<div class="st-chart-hd"><h3>' + escHtml(title) + '</h3>'
-      + (chips ? '<span class="st-lg">' + chips + '</span>' : '')
-      +'</div>'
-      +'<div class="st-chart-wrap"><canvas id="' + canvasId + '"></canvas></div>'
-      +'</div>';
-  }
+};
+var KEYS = ['bb', 'wg'];
 
-  function resultsTable(prefix) {
-    return '<div class="st-results-sec">'
-      +'<button class="st-toggle" id="'+prefix+'-toggle">'
-      +'<span>📋 Results</span> <span id="'+prefix+'-count" style="color:var(--st-subtext)"></span>'
-      +'<span class="st-arr">▲</span></button>'
-      +'<div class="st-scroll-hint">swipe to scroll →</div>'
-      +'<div class="st-results-body" id="'+prefix+'-body">'
-      +'<table class="st"><thead><tr>'
-      +'<th>#</th>'
-      +'<th>Timestamp'+sortBtns(prefix+'-sb','time')+'</th>'
-      +'<th>Server</th>'
-      +'<th>Download'+sortBtns(prefix+'-sb','dl')+'</th>'
-      +'<th>Upload'+sortBtns(prefix+'-sb','ul')+'</th>'
-      +'<th>Latency'+sortBtns(prefix+'-sb','lat')+'</th>'
-      +'<th>Jitter'+sortBtns(prefix+'-sb','jit')+'</th>'
-      +'<th>Packet Loss</th>'
-      +'<th>Result</th>'
-      +'</tr></thead><tbody id="'+prefix+'-tbody"></tbody></table>'
-      +'</div></div>';
-  }
-  function statsCards(prefix) {
-    return '<div class="st-cards">'
-      +'<div class="st-card st-dl"><div class="st-lbl">Download</div><div class="st-val" id="'+prefix+'-dl">—<span class="st-unit">Mbps</span></div></div>'
-      +'<div class="st-card st-ul"><div class="st-lbl">Upload</div><div class="st-val" id="'+prefix+'-ul">—<span class="st-unit">Mbps</span></div></div>'
-      +'<div class="st-card st-lat"><div class="st-lbl">Latency</div><div class="st-val" id="'+prefix+'-lat">—<span class="st-unit">ms</span></div></div>'
-      +'<div class="st-card st-jit"><div class="st-lbl">Jitter</div><div class="st-val" id="'+prefix+'-jit">—<span class="st-unit">ms</span></div></div>'
-      +'<div class="st-card"><div class="st-lbl">Peak DL</div><div class="st-val" id="'+prefix+'-pk-dl" style="color:var(--st-green)">—<span class="st-unit">Mbps</span></div>'
-      +'<div class="st-lbl" style="margin-top:0.4rem">Lowest DL</div><div class="st-val" id="'+prefix+'-lo-dl" style="color:var(--st-muted)">—<span class="st-unit">Mbps</span></div></div>'
-      +'<div class="st-card"><div class="st-lbl">Peak UL</div><div class="st-val" id="'+prefix+'-pk-ul" style="color:var(--st-blue)">—<span class="st-unit">Mbps</span></div>'
-      +'<div class="st-lbl" style="margin-top:0.4rem">Lowest UL</div><div class="st-val" id="'+prefix+'-lo-ul" style="color:var(--st-muted)">—<span class="st-unit">Mbps</span></div></div>'
-      +'<div class="st-card"><div class="st-lbl">Best Loss</div><div class="st-val" id="'+prefix+'-bl" style="color:var(--st-green)">—<span class="st-unit">%</span></div>'
-      +'<div class="st-lbl" style="margin-top:0.4rem">Worst Loss</div><div class="st-val" id="'+prefix+'-wl" style="color:#f44336">—<span class="st-unit">%</span></div></div>'
-      +'<div class="st-card st-srv"><div class="st-lbl">Server</div><div class="st-val" id="'+prefix+'-srv">—</div></div>'
-      +'</div>';
-  }
-  return ''
-    // Clear modal
-    +'<div id="st-modal">'
-    +'<div class="st-modal-box">'
-    +'<h4>🗑 Clear Results</h4><p>Which results would you like to clear?</p>'
-    +'<div class="st-modal-opts">'
-    +'<button class="st-modal-opt" id="st-clr-bb">📡 Broadband results only</button>'
-    +'<button class="st-modal-opt" id="st-clr-vpn">🔒 VPN results only</button>'
-    +'<button class="st-modal-opt st-danger" id="st-clr-both">⚠ Clear both</button>'
-    +'<button class="st-modal-opt st-cancel" id="st-clr-cancel">✕ Cancel</button>'
-    +'</div></div></div>'
-    // Header: identity and freshness. Actions live in their own row below.
-    +'<div class="st-head">'
-    +'<svg class="st-logo" viewBox="0 0 32 32" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">'
-      // Static form of the live progress ring: dim track, bright fill, needle.
-      +'<path class="st-logo-track" d="M5 24a11 11 0 0 1 22 0"/>'
-      +'<path class="st-logo-arc" d="M5 24A11 11 0 0 1 22.31 14.99"/>'
-      +'<line class="st-logo-needle" x1="16" y1="24" x2="21.16" y2="16.63"/>'
-      +'<circle class="st-logo-hub" cx="16" cy="24" r="1.9"/>'
-    +'</svg>'
-    +'<h2 class="st-title">Speedtest</h2>'
-    +'<span class="st-last" id="st-last" title="Last broadband test"></span>'
-    +'<span class="st-last" id="wg-last" style="margin-left:0.55rem;color:#a78bfa" title="Last VPN test"></span>'
-    +'</div>'
-    // Toolbar
-    +'<div class="st-toolbar">'
-    +ring('st-ring')
-    +'<button class="st-btn st-btn-run" id="st-run-btn">'
-    +'<span id="st-lbl">▶ RUN TEST</span>'
-    +'<span id="st-phase" style="display:none;font-size:0.68rem;opacity:0.7"></span>'
-    +'<span id="st-timer" style="display:none;font-size:0.68rem;opacity:0.5"></span>'
-    +'</button>'
-    +ring('st-wg-ring')
-    +'<button class="st-btn st-btn-wg" id="st-wg-btn">'
-    +'<span id="st-wg-lbl">▶ RUN VPN TEST</span>'
-    +'<span id="st-wg-phase" style="display:none;font-size:0.68rem;opacity:0.7"></span>'
-    +'<span id="st-wg-timer" style="display:none;font-size:0.68rem;opacity:0.5"></span>'
-    +'</button>'
-    +'<button class="st-btn st-btn-clr" id="st-clr-btn">🗑 CLEAR</button>'
-    +'</div>'
-    // Status & error
-    +'<div id="st-status"></div>'
-    +'<div id="st-error">⚠ Could not read results — your LuCI session may have expired. Reload the page.</div>'
-    // Broadband section
-    + statsCards('s')
-    + chartSec('Speed', 'st-speed-chart', [['Download','#00e676'],['Upload','#2979ff']])
-    +'<div class="st-chart-row">'
-    + chartSec('Latency / Jitter', 'st-lat-chart', [['Latency','#ff9100'],['Jitter','#d500f9']])
-    + chartSec('Packet Loss', 'st-loss-chart', null)
-    +'</div>'
-    + resultsTable('bb')
-    // WireGuard section
-    +'<div class="st-wg-hdr"><h3>🔒 WireGuard VPN Test</h3></div>'
-    + statsCards('wg')
-    + chartSec('VPN Speed', 'wg-speed-chart', [['Download','#00e676'],['Upload','#2979ff']])
-    +'<div class="st-chart-row">'
-    + chartSec('VPN Latency / Jitter', 'wg-lat-chart', [['Latency','#ff9100'],['Jitter','#d500f9']])
-    + chartSec('VPN Packet Loss', 'wg-loss-chart', null)
-    +'</div>'
-    + resultsTable('wg');
-}
+// How a live event maps onto the page: the tile it drives and the stretch of
+// the progress bar it covers. Download and upload take about equally long.
+var PHASES = {
+  ping:     { tile: 'lat', label: 'Measuring latency', from: 0,    span: 0.06 },
+  download: { tile: 'dl',  label: 'Testing download',  from: 0.06, span: 0.47 },
+  upload:   { tile: 'ul',  label: 'Testing upload',    from: 0.53, span: 0.45 }
+};
 
-// ── View ──────────────────────────────────────────────────────────────────
+var TILES = [
+  { k: 'dl',   col: DL,   label: 'Download', unit: 'Mbps', c: '--st-dl',  big: true },
+  { k: 'ul',   col: UL,   label: 'Upload',   unit: 'Mbps', c: '--st-ul',  big: true },
+  { k: 'lat',  col: LAT,  label: 'Latency',  unit: 'ms',   c: '--st-lat', digits: 1 },
+  { k: 'jit',  col: JIT,  label: 'Jitter',   unit: 'ms',   c: '--st-jit', digits: 1 },
+  { k: 'loss', col: LOSS, label: 'Loss',     unit: '%',    c: '--st-bad', digits: 1 }
+];
+
+var CHARTS = [
+  { k: 'speed', title: 'Speed',   unit: 'Mbps', wide: true, series: [['Download', DL, 'dl'], ['Upload', UL, 'ul']] },
+  { k: 'delay', title: 'Latency and jitter', unit: 'ms',    series: [['Latency', LAT, 'lat'], ['Jitter', JIT, 'jit']] },
+  { k: 'loss',  title: 'Packet loss', unit: '%', min: 1,    series: [['Loss', LOSS, 'bad']] }
+];
+
+var COLUMNS = [
+  { label: 'Time', col: TIME, left: true },
+  { label: 'Server', left: true },
+  { label: 'Download', col: DL },
+  { label: 'Upload', col: UL },
+  { label: 'Latency', col: LAT, asc: true },
+  { label: 'Jitter', col: JIT, asc: true },
+  { label: 'Loss', col: LOSS },
+  { label: 'Result' }
+];
+
 return view.extend({
-  _charts: {},
-  _servers:   [],
-  _wgServers: [],
-  _bbRows: [], _wgRows: [],
-  _bbSortCol:'time', _bbSortDir:'desc',
-  _wgSortCol:'time', _wgSortDir:'desc',
+  handleSaveApply: null,
+  handleSave: null,
+  handleReset: null,
+
+  _raw: null,
+  _state: null,
+  _run: null,      // { key, started, before, live } while a test is in flight
+  _tick: null,
   _pollTimer: null,
+  _observer: null,
+  _pollFn: null,
 
-
-  // Both CSVs come from one authenticated endpoint. They used to be symlinked
-  // into /www, which made the whole history readable without a LuCI session;
-  // fetching them together also halves the forks per refresh.
-  // cache:'no-store' matters - LuCI's request module returns stale CSV.
+  // Both CSVs come from one authenticated endpoint, one fork per refresh.
+  // Resolves to null when they could not be read, which is not the same as
+  // being empty.
   _fetchResults: function() {
-    return fetch('/cgi-bin/get-results.cgi?_=' + Date.now(), stFetchOpts('GET'))
+    return api.fetch('/cgi-bin/get-results.cgi')
       .then(function(r) { return r.ok ? r.text() : null; })
       .then(function(text) {
-        // null distinguishes "could not read" from "file exists but empty".
-        if (text === null) return { bb: null, wg: null };
         var BB = '#ST#BB#\n', WG = '\n#ST#WG#\n';
-        if (text.indexOf(BB) !== 0) return { bb: null, wg: null };
+        if (text === null || text.indexOf(BB) !== 0) return null;
         var split = text.indexOf(WG, BB.length - 1);
-        if (split < 0) return { bb: null, wg: null };
-        return {
-          bb: text.slice(BB.length, split),
-          wg: text.slice(split + WG.length)
-        };
+        if (split < 0) return null;
+        return { raw: text, bb: text.slice(BB.length, split), wg: text.slice(split + WG.length) };
       })
-      .catch(function() { return { bb: null, wg: null }; });
+      .catch(function() { return null; });
   },
 
-  load: function() {
+  load: function() { return this._fetchResults(); },
+
+  // ── Drawing ─────────────────────────────────────────────────────────────
+  _apply: function(res) {
+    this._errEl.hidden = (res !== null);
+    if (res === null || res.raw === this._raw) return;
+    this._raw = res.raw;
+    KEYS.forEach(function(key) {
+      this._state[key].rows = parseCsv(res[key]);
+      this._draw(key);
+    }, this);
+  },
+
+  _refresh: function() {
     var self = this;
-    // Chart.js failing is not fatal - the results tables should still render.
-    return loadChartJs()
-      .catch(function() { return null; })
-      .then(function() { return self._fetchResults(); })
-      .catch(function(e) { return { bb: null, wg: null, error: String(e) }; });
+    return this._fetchResults().then(function(res) { self._apply(res); return res; });
   },
 
+  _draw: function(key) {
+    var st = this._state[key], el = st.el;
+    var good = st.rows.filter(function(p) { return !isFail(p); });
+    var last = good[good.length - 1];
 
-  // Unified chart + stat-card update — used for both broadband and WireGuard sections.
-  // cfg: { pfx, speedChart, latChart, lossChart, serverArr, lastElId, lastLabel }
-  _updateCharts: function(rows, cfg) {
-    var labels=[], dl=[], ul=[], ping=[], jitter=[], loss=[];
-    cfg.serverArr.length = 0;
-    var sorted = rows.slice().sort(function(a,b){ return a[0].localeCompare(b[0]); });
-    sorted.forEach(function(p) {
-      if (/^(ERROR|TIMEOUT)/.test(p[1])) return;
-      labels.push(p[0].slice(5,16));
-      cfg.serverArr.push((p[1]||'').replace(SVR_NAME_RE, '$1 - $2'));
-      ping.push(parseFloat(p[2])||0);   jitter.push(parseFloat(p[3])||0);
-      loss.push(p[4]==='N/A' ? null : (parseFloat(p[4])||0));
-      dl.push(parseFloat(p[5])||0);     ul.push(parseFloat(p[6])||0);
-    });
-    var c = this._charts;
-    function upd(ch, lbl) {
-      if (!ch) return;
-      ch.data.labels = lbl;
-      for (var i = 2; i < arguments.length; i++) ch.data.datasets[i-2].data = arguments[i];
-      ch.update();
-    }
-    upd(c[cfg.speedChart], labels, dl, ul);
-    upd(c[cfg.latChart],   labels, ping, jitter);
-    upd(c[cfg.lossChart],  labels, loss);
-    if (!dl.length) return;
-    var i = dl.length - 1, px = cfg.pfx;
-    set(px+'-dl',    dl[i].toFixed(1)    +'<span class="st-unit">Mbps</span>');
-    set(px+'-ul',    ul[i].toFixed(1)    +'<span class="st-unit">Mbps</span>');
-    set(px+'-lat',   ping[i].toFixed(1)  +'<span class="st-unit">ms</span>');
-    set(px+'-jit',   jitter[i].toFixed(1)+'<span class="st-unit">ms</span>');
-    set(px+'-pk-dl', Math.max.apply(null,dl).toFixed(1)+'<span class="st-unit">Mbps</span>');
-    set(px+'-lo-dl', Math.min.apply(null,dl).toFixed(1)+'<span class="st-unit">Mbps</span>');
-    set(px+'-pk-ul', Math.max.apply(null,ul).toFixed(1)+'<span class="st-unit">Mbps</span>');
-    set(px+'-lo-ul', Math.min.apply(null,ul).toFixed(1)+'<span class="st-unit">Mbps</span>');
-    var srvEl = document.getElementById(px+'-srv');
-    if (srvEl) srvEl.textContent = cfg.serverArr[i] || '—';
-    var lastEl = document.getElementById(cfg.lastElId);
-    if (lastEl) lastEl.textContent = cfg.lastLabel + labels[i];
-    var vl = loss.filter(function(v){ return v !== null; });
-    if (vl.length) {
-      set(px+'-bl', Math.min.apply(null,vl).toFixed(2)+'<span class="st-unit">%</span>');
-      set(px+'-wl', Math.max.apply(null,vl).toFixed(2)+'<span class="st-unit">%</span>');
-    }
-  },
+    if (!(this._run && this._run.key === key)) el.sub.textContent = last ? fmtWhen(last[TIME]) + ' \u00b7 ' + serverName(last) : 'No results yet';
+    var testing = this._run && this._run.key === key;
+    el.empty.hidden = st.rows.length > 0 || testing;
+    el.tilesBox.hidden = st.rows.length === 0 && !testing;
+    el.body.hidden = st.rows.length === 0;
+    el.count.textContent = st.rows.length;
+    el.clear.disabled = st.rows.length === 0;
 
-  _updateBbCharts: function(rows) {
-    this._updateCharts(rows, {
-      pfx: 's', speedChart: 'speed', latChart: 'lat', lossChart: 'loss',
-      serverArr: this._servers, lastElId: 'st-last', lastLabel: 'last run: '
-    });
-  },
-
-  _updateWgCharts: function(rows) {
-    this._updateCharts(rows, {
-      pfx: 'wg', speedChart: 'wgSpeed', latChart: 'wgLat', lossChart: 'wgLoss',
-      serverArr: this._wgServers, lastElId: 'wg-last', lastLabel: 'vpn: '
-    });
-  },
-
-  _loadAndRefresh: function() {
-    var self = this;
-    return self._fetchResults().then(function(res) {
-      self._bbRows = parseCsv(res.bb || '');
-      self._wgRows = parseCsv(res.wg || '');
-      self._updateBbCharts(self._bbRows);
-      self._updateWgCharts(self._wgRows);
-      renderRows(self._bbRows, 'bb-tbody', 'bb-count', self._bbSortCol, self._bbSortDir);
-      renderRows(self._wgRows, 'wg-tbody', 'wg-count', self._wgSortCol, self._wgSortDir);
-      var errEl = document.getElementById('st-error');
-      if (errEl) {
-        // null = endpoint unreachable or session rejected;
-        // '' or rows = the file was read successfully.
-        if (res.bb === null || res.wg === null) {
-          errEl.textContent = '⚠ Could not read results — your LuCI session may have expired. Reload the page.';
-          errEl.style.display = 'block';
-        } else {
-          errEl.style.display = 'none';
-        }
+    TILES.forEach(function(t) {
+      var vals = good.map(function(p) { return num(p[t.col]); }).filter(function(v) { return v !== null; });
+      var cur = last ? num(last[t.col]) : null;
+      var d = function(v) { return t.digits === undefined ? speedDigits(v) : t.digits; };
+      el.tiles[t.k].val.textContent = fmtNum(cur, d(cur));
+      var rng = '';
+      if (vals.length > 1) {
+        var lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+        var avg = vals.reduce(function(a, b) { return a + b; }, 0) / vals.length;
+        rng = (t.big ? 'avg ' + fmtNum(avg, d(avg)) + ' \u00b7 ' : '')
+            + fmtNum(lo, d(lo)) + '\u2013' + fmtNum(hi, d(hi));
       }
-      return { bb: self._bbRows.length, wg: self._wgRows.length };
+      el.tiles[t.k].rng.textContent = rng;
+    });
+
+    st.good = good;
+    this._feedCharts(key);
+    this._drawRows(key);
+  },
+
+  _drawRows: function(key) {
+    var st = this._state[key];
+    if (!st.open) return;    // built on first expand
+    var col = st.sortCol, dir = st.sortAsc ? 1 : -1;
+    var rows = st.rows.slice().sort(function(a, b) {
+      if (col === TIME) return dir * (a[TIME] < b[TIME] ? -1 : a[TIME] > b[TIME] ? 1 : 0);
+      // Failed tests carry zeros; keep them last whichever way we sort.
+      if (isFail(a) !== isFail(b)) return isFail(a) ? 1 : -1;
+      return dir * ((num(a[col]) || 0) - (num(b[col]) || 0));
+    });
+    var frag = document.createDocumentFragment();
+    rows.forEach(function(p) {
+      var bad = isFail(p), url = safeHref(p[URL_]), loss = num(p[LOSS]);
+      function td(title, text, cls) {
+        return E('div', { 'class': 'td' + (cls ? ' ' + cls : ''), 'data-title': title }, [ text ]);
+      }
+      frag.appendChild(E('div', { 'class': 'tr' + (bad ? ' st-err' : '') }, [
+        td('Time', p[TIME].slice(0, 16), 'st-l'),
+        td('Server', bad ? E('span', { 'class': 'st-fail' }, [ serverName(p) ]) : serverName(p), 'st-l st-srv'),
+        td('Download', bad ? '\u2014' : fmtNum(num(p[DL]), 1)),
+        td('Upload',   bad ? '\u2014' : fmtNum(num(p[UL]), 1)),
+        td('Latency',  bad ? '\u2014' : fmtNum(num(p[LAT]), 1)),
+        td('Jitter',   bad ? '\u2014' : fmtNum(num(p[JIT]), 1)),
+        td('Loss', bad || loss === null ? '\u2014' : loss.toFixed(1) + '%',
+          bad || !loss ? '' : loss > 5 ? 'st-fail' : 'st-warn'),
+        td('Result', url
+          ? E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, [ 'View' ])
+          : '\u2014')
+      ]));
+    });
+    var table = st.el.table;
+    while (table.children.length > 1) table.removeChild(table.lastChild);
+    table.appendChild(frag);
+  },
+
+  // ── Charts ──────────────────────────────────────────────────────────────
+  _initCharts: function() {
+    var self = this;
+    if (!window.Chart) return;
+    KEYS.forEach(function(key) {
+      var st = self._state[key];
+      CHARTS.forEach(function(def) {
+        st.charts[def.k] = new Chart(st.el.canvas[def.k], {
+          type: 'line',
+          data: { labels: [], datasets: def.series.map(function(s) {
+            return { label: s[0], data: [], fill: true, borderWidth: 2, cubicInterpolationMode: 'monotone',
+                     pointHoverRadius: 5, spanGaps: true };
+          }) },
+          options: {
+            responsive: true, maintainAspectRatio: false, animation: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+              legend: { display: false },
+              colors: { enabled: false },
+              tooltip: {
+                borderWidth: 1, padding: 10, usePointStyle: true, boxWidth: 8, boxHeight: 8,
+                callbacks: {
+                  title: function(items) { return items.length ? fmtWhen(items[0].label) : ''; },
+                  label: function(it) {
+                    return ' ' + it.dataset.label + '  ' + fmtNum(it.parsed.y, def.k === 'speed' ? 1 : 2) + ' ' + def.unit;
+                  },
+                  footer: function(items) {
+                    var p = items.length && st.good[items[0].dataIndex];
+                    return p ? serverName(p) : '';
+                  }
+                }
+              }
+            },
+            scales: {
+              x: { grid: { display: false }, ticks: {
+                maxRotation: 0, autoSkipPadding: 28,
+                callback: function(v) {
+                  var ts = this.getLabelForValue(v);
+                  return this.stByDay ? fmtDay(ts) : ts.slice(11, 16);
+                }
+              }, afterBuildTicks: function(axis) {
+                // One tick per day, or the same date repeats along the axis.
+                var days = st.good.map(function(p) { return p[TIME].slice(0, 10); });
+                axis.stByDay = days.length > 0 && days[0] !== days[days.length - 1];
+                if (axis.stByDay) axis.ticks = axis.ticks.filter(function(t) {
+                  return t.value === 0 || days[t.value] !== days[t.value - 1];
+                });
+              } },
+              y: { beginAtZero: true, suggestedMax: def.min, border: { display: false },
+                   ticks: { maxTicksLimit: def.wide ? 6 : 4 } }
+            }
+          }
+        });
+      });
+    });
+    this._paintCharts();
+    KEYS.forEach(this._feedCharts, this);
+  },
+
+  _feedCharts: function(key) {
+    var st = this._state[key], good = st.good || [];
+    var radius = good.length > 40 ? 0 : 2.5;
+    CHARTS.forEach(function(def) {
+      var ch = st.charts[def.k];
+      if (!ch) return;
+      ch.data.labels = good.map(function(p) { return p[TIME]; });
+      def.series.forEach(function(s, i) {
+        ch.data.datasets[i].data = good.map(function(p) { return num(p[s[1]]); });
+        ch.data.datasets[i].pointRadius = radius;
+      });
+      ch.update();
     });
   },
 
+  // Also run on every theme change, so open charts follow a dark/light switch.
+  _paintCharts: function() {
+    var root = this._root, c = resolveColors(root), font = getComputedStyle(root).fontFamily;
+    function rgb(k, a) { return a === undefined ? 'rgb(' + c[k] + ')' : 'rgba(' + c[k] + ',' + a + ')'; }
+    KEYS.forEach(function(key) {
+      var st = this._state[key];
+      CHARTS.forEach(function(def) {
+        var ch = st.charts[def.k];
+        if (!ch) return;
+        def.series.forEach(function(s, i) {
+          var ds = ch.data.datasets[i];
+          ds.borderColor = ds.pointBackgroundColor = ds.pointBorderColor = rgb(s[2]);
+          ds.backgroundColor = function(ctx) {
+            var a = ctx.chart.chartArea;
+            if (!a) return rgb(s[2], 0.1);
+            var g = ctx.chart.ctx.createLinearGradient(0, a.top, 0, a.bottom);
+            g.addColorStop(0, rgb(s[2], 0.22));
+            g.addColorStop(1, rgb(s[2], 0));
+            return g;
+          };
+        });
+        var o = ch.options, t = o.plugins.tooltip, f = { family: font, size: 11 };
+        t.backgroundColor = rgb('panel'); t.borderColor = rgb('line');
+        t.titleColor = rgb('text'); t.bodyColor = rgb('text'); t.footerColor = rgb('dim');
+        t.titleFont = { family: font, size: 12 }; t.bodyFont = { family: font, size: 12 };
+        t.footerFont = { family: font, size: 11, weight: 'normal' };
+        o.scales.x.ticks.color = o.scales.y.ticks.color = rgb('dim');
+        o.scales.x.ticks.font = o.scales.y.ticks.font = f;
+        o.scales.x.border = { color: rgb('hair') };
+        o.scales.y.grid = { color: rgb('hair') };
+        ch.update();
+      });
+    }, this);
+  },
 
-  render: function(data) {
-    // Resolve light/dark before building the DOM, so the first paint is right.
-    stApplyTheme();
-    var self = this;
+  _applyTheme: function() {
+    var root = this._root;
+    root.classList.toggle('st-dark', isDark());
+    // Does the theme already draw .cbi-section as a card?
+    root.classList.remove('st-bare');
+    var cs = getComputedStyle(this._state.bb.el.sec);
+    root.classList.toggle('st-bare', parseFloat(cs.borderTopWidth) === 0 && cs.boxShadow === 'none'
+      && /^(transparent|rgba\(\d+, \d+, \d+, 0\))$/.test(cs.backgroundColor));
+    // Inner corners follow the card's own, so a theme's rounding carries over.
+    var r = parseFloat(getComputedStyle(this._state.bb.el.sec).borderTopLeftRadius) || 0;
+    root.style.setProperty('--st-r', Math.round(r * 2 / 3) + 'px');
+  },
 
-    var root = E('div', { class:'st-root' });
-    root.innerHTML = buildHtml();
+  // ── Messages and progress ───────────────────────────────────────────────
+  _say: function(key, type, text) {
+    var el = this._state[key].el.msg;
+    el.className = 'st-msg alert-message ' + type;
+    el.textContent = text;
+    el.hidden = !text;
+  },
 
-    // ── Init charts once the canvases are actually in the document ────────
-    // LuCI inserts the node returned by render() asynchronously; polling for
-    // the canvas is more reliable than guessing a fixed delay.
-    var initTries = 0;
-    function initCharts() {
-      if (!document.getElementById('st-speed-chart')) {
-        if (++initTries > 60) return;
-        setTimeout(initCharts, 50);
+  _showRun: function() {
+    var run = this._run;
+    KEYS.forEach(function(key) {
+      var el = this._state[key].el, mine = !!run && run.key === key;
+      el.run.disabled = !!run;
+      el.bar.hidden = !mine;
+      el.tilesBox.classList.toggle('st-running', mine);
+      if (!mine) {
+        el.run.textContent = SECTIONS[key].button;
+        el.fill.style.transform = '';
+        TILES.forEach(function(t) { el.tiles[t.k].tile.classList.remove('st-live', 'st-done'); });
         return;
       }
-      var ds = {
-        speed: [
-          { label:'Download Mbps', data:[], borderColor:'#00e676', backgroundColor:'#00e67614', fill:true, tension:0.35, pointRadius:3, pointHoverRadius:6, pointBackgroundColor:'#00e676' },
-          { label:'Upload Mbps',   data:[], borderColor:'#2979ff', backgroundColor:'#2979ff14', fill:true, tension:0.35, pointRadius:3, pointHoverRadius:6, pointBackgroundColor:'#2979ff' }
-        ],
-        lat: [
-          { label:'Latency ms', data:[], borderColor:'#ff9100', backgroundColor:'#ff910014', fill:true, tension:0.35, pointRadius:3, pointHoverRadius:6, pointBackgroundColor:'#ff9100' },
-          { label:'Jitter ms',  data:[], borderColor:'#d500f9', backgroundColor:'#d500f914', fill:true, tension:0.35, pointRadius:3, pointHoverRadius:6, pointBackgroundColor:'#d500f9' }
-        ],
-        loss: [
-          { label:'Packet Loss %', data:[], borderColor:'#f44336', backgroundColor:'#f4433614', fill:true, tension:0.35, pointRadius:3, pointHoverRadius:6, pointBackgroundColor:'#f44336', spanGaps:true }
-        ]
-      };
-      // Destroy existing Chart instances to free canvas contexts + RAF loops
-      Object.keys(self._charts).forEach(function(k) {
-        if (self._charts[k] && typeof self._charts[k].destroy === 'function') {
-          self._charts[k].destroy();
-        }
-      });
-      self._charts = {};
-      self._charts.speed   = makeChart('st-speed-chart', ds.speed, self._servers, 2000);
-      self._charts.lat     = makeChart('st-lat-chart', ds.lat, self._servers);
-      self._charts.loss    = makeChart('st-loss-chart', ds.loss, self._servers, 100);
-      self._charts.wgSpeed = makeChart('wg-speed-chart', JSON.parse(JSON.stringify(ds.speed)), self._wgServers, 500);
-      self._charts.wgLat   = makeChart('wg-lat-chart', JSON.parse(JSON.stringify(ds.lat)), self._wgServers);
-      self._charts.wgLoss  = makeChart('wg-loss-chart', JSON.parse(JSON.stringify(ds.loss)), self._wgServers, 100);
-
-      // Populate with loaded data
-      if (data && !data.error) {
-        self._bbRows = parseCsv(data.bb);
-        self._wgRows = parseCsv(data.wg);
-        self._updateBbCharts(self._bbRows);
-        self._updateWgCharts(self._wgRows);
-        renderRows(self._bbRows, 'bb-tbody', 'bb-count', self._bbSortCol, self._bbSortDir);
-        renderRows(self._wgRows, 'wg-tbody', 'wg-count', self._wgSortCol, self._wgSortDir);
-        var errEl = root.querySelector('#st-error');
-        if (errEl) errEl.style.display = (data.bb===null || data.wg===null) ? 'block' : 'none';
-      }
-    }
-    initCharts();
-
-    // Some LuCI themes toggle dark mode without a reload.
-    if (!window._stThemeWatch) {
-      window._stThemeWatch = true;
-      // Guarded: a throw here would abort render() and blank the page.
-      try {
-        new window.MutationObserver(stApplyTheme).observe(document.documentElement,
-          { attributes: true, attributeFilter: ['data-darkmode', 'class'] });
-      } catch (e) {}
-      try {
-        window.matchMedia('(prefers-color-scheme: dark)')
-              .addEventListener('change', stApplyTheme);
-      } catch (e) {}
-    }
-
-    // ── Sort buttons ──────────────────────────────────────────────────────
-    root.querySelectorAll('.bb-sb').forEach(function(btn) {
-      btn.addEventListener('click', function() {
-        root.querySelectorAll('.bb-sb').forEach(function(b){ b.classList.remove('active'); });
-        btn.classList.add('active');
-        self._bbSortCol = btn.dataset.col;
-        self._bbSortDir = btn.dataset.dir;
-        renderRows(self._bbRows, 'bb-tbody', 'bb-count', self._bbSortCol, self._bbSortDir);
-      });
-    });
-    root.querySelectorAll('.wg-sb').forEach(function(btn) {
-      btn.addEventListener('click', function() {
-        root.querySelectorAll('.wg-sb').forEach(function(b){ b.classList.remove('active'); });
-        btn.classList.add('active');
-        self._wgSortCol = btn.dataset.col;
-        self._wgSortDir = btn.dataset.dir;
-        renderRows(self._wgRows, 'wg-tbody', 'wg-count', self._wgSortCol, self._wgSortDir);
-      });
-    });
-    // Activate default (time desc) sort buttons
-    var defBb = root.querySelector('.bb-sb[data-col="time"][data-dir="desc"]');
-    if (defBb) defBb.classList.add('active');
-    var defWg = root.querySelector('.wg-sb[data-col="time"][data-dir="desc"]');
-    if (defWg) defWg.classList.add('active');
-
-    // ── Results toggles ───────────────────────────────────────────────────
-    ['bb','wg'].forEach(function(pfx) {
-      var btn = root.querySelector('#'+pfx+'-toggle');
-      if (btn) btn.addEventListener('click', function() {
-        btn.classList.toggle('open');
-        var body = root.querySelector('#'+pfx+'-body');
-        if (body) body.classList.toggle('open');
-      });
-    });
-
-    // ── Clear modal ───────────────────────────────────────────────────────
-    function openModal()  { var m=root.querySelector('#st-modal'); if(m) m.classList.add('visible'); }
-    function closeModal() { var m=root.querySelector('#st-modal'); if(m) m.classList.remove('visible'); }
-
-    var clrBtn = root.querySelector('#st-clr-btn');
-    if (clrBtn) clrBtn.addEventListener('click', openModal);
-    var cancelBtn = root.querySelector('#st-clr-cancel');
-    if (cancelBtn) cancelBtn.addEventListener('click', closeModal);
-
-    function doClear(target) {
-      closeModal();
-      var btn = root.querySelector('#st-clr-btn');
-      if (btn) btn.disabled = true;
-      fetch('/cgi-bin/clear-results.cgi?target='+target+'&_='+Date.now(), stFetchOpts('POST'))
-        .then(function(r){ return r.json(); })
-        .then(function(json) {
-          if (json.status==='ok') {
-            var msg = target==='both' ? 'Both results cleared.' : (target==='broadband'?'Broadband':'VPN')+' results cleared.';
-            setStatus('✓ '+msg, 'success');
-            self._loadAndRefresh().then(function(){ setTimeout(function(){ setStatus('',''); }, 3000); });
-          } else { setStatus('⚠ Could not clear: '+(json.message||''), 'error'); }
-        })
-        .catch(function(){ setStatus('⚠ Could not contact clear-results endpoint.','error'); })
-        .finally(function(){ var b=root.querySelector('#st-clr-btn'); if(b) b.disabled=false; });
-    }
-
-    var bbBtn = root.querySelector('#st-clr-bb');
-    if (bbBtn) bbBtn.addEventListener('click', function(){ doClear('broadband'); });
-    var vpnBtn = root.querySelector('#st-clr-vpn');
-    if (vpnBtn) vpnBtn.addEventListener('click', function(){ doClear('vpn'); });
-    var bothBtn = root.querySelector('#st-clr-both');
-    if (bothBtn) bothBtn.addEventListener('click', function(){ doClear('both'); });
-
-    // ── Run test ──────────────────────────────────────────────────────────
-    function runTest(isWg) {
-      var btnId  = isWg ? 'st-wg-btn'  : 'st-run-btn';
-      var othId  = isWg ? 'st-run-btn' : 'st-wg-btn';
-      var lblId  = isWg ? 'st-wg-lbl'  : 'st-lbl';
-      var btn    = document.getElementById(btnId);
-      var other  = document.getElementById(othId);
-      var lbl    = document.getElementById(lblId);
-      var url    = '/cgi-bin/run-speedtest.cgi' + (isWg ? '?type=wg' : '');
-      var dur    = isWg ? 45 : 30;
-      var msg    = isWg ? '⏳ WireGuard speedtest started — ~45 seconds…' : '⏳ Speedtest started — ~30 seconds…';
-
-      function resetBtn() {
-        if (btn)   btn.disabled   = false;
-        if (other) other.disabled = false;
-        if (lbl)   lbl.textContent = isWg ? '▶ RUN VPN TEST' : '▶ RUN TEST';
-      }
-
-      if (btn)   btn.disabled   = true;
-      if (other) other.disabled = true;
-      if (lbl)   lbl.textContent = 'RUNNING…';
-      setStatus(msg, 'info');
-      var rowsBefore = isWg ? self._wgRows.length : self._bbRows.length;
-      startProgress(dur, btnId);
-      fetch(url + (url.indexOf('?')>=0 ? '&' : '?') + '_='+Date.now(), stFetchOpts('POST'))
-        .then(function(r){ return r.json(); })
-        .then(function(json) {
-          if (json.status==='already_running') {
-            setStatus('⚠ A test is already running, please wait.','error');
-            stopProgress(btnId);
-            resetBtn();
-            return;
-          }
-          if (json.status!=='started') {
-            setStatus('⚠ '+(json.message||'Speedtest could not be started.'),'error');
-            stopProgress(btnId);
-            resetBtn();
-            return;
-          }
-          // Poll every 5s. The window must outlast the server-side watchdog
-          // (90s broadband / 120s VPN) or the UI reports its own timeout
-          // instead of the real reason written to the CSV.
-          var maxAttempts = isWg ? 32 : 26;
-          var attempts = 0;
-          var timerKey = isWg ? '_wgPollTimer' : '_bbPollTimer';
-          clearInterval(self[timerKey]);
-          self[timerKey] = setInterval(function() {
-            attempts++;
-            self._loadAndRefresh().then(function(counts) {
-              var rowsNow = isWg ? counts.wg : counts.bb;
-              if (rowsNow > rowsBefore) {
-                clearInterval(self[timerKey]);
-                stopProgress(btnId);
-                var rows = isWg ? self._wgRows : self._bbRows;
-                // Find the actual newest row by timestamp regardless of sort order
-                var newest = rows.reduce(function(a, b) {
-                  return (!a || b[0] > a[0]) ? b : a;
-                }, null);
-                var isErr = newest && /^(ERROR|TIMEOUT)/.test(newest[1]);
-                if (isErr) {
-                  var svrInfo = newest[1].replace(/^(?:ERROR|TIMEOUT)\s*/, '');
-                  var errMsg;
-                  if (/\[no-wg-ip\]/.test(newest[1])) {
-                    // Not a network failure - the test never ran.
-                    errMsg = '⚠ No WireGuard interface has an IP address. '
-                           + 'Is the tunnel connected? If it is, set WG_IFACE in '
-                           + '/etc/speedtest.conf to the right interface name.';
-                  } else if (/^TIMEOUT/.test(newest[1])) {
-                    errMsg = '⚠ Speedtest timed out' + (svrInfo ? ' (' + svrInfo + ')' : '')
-                           + ' — the server may be unreachable on this connection.';
-                  } else {
-                    errMsg = '⚠ Speedtest failed' + (svrInfo ? ' (' + svrInfo + ')' : '')
-                           + ' — see /tmp/speedtest-wg-cgi.log for the reason.';
-                  }
-                  setStatus(errMsg, 'error');
-                } else {
-                  setStatus('✓ Test complete — charts updated!', 'success');
-                  setTimeout(function(){ setStatus('',''); }, 5000);
-                }
-                resetBtn();
-              } else if (attempts >= maxAttempts) {
-                clearInterval(self[timerKey]);
-                stopProgress(btnId);
-                setStatus('⚠ Timed out waiting for result.','error');
-                resetBtn();
-              }
-            });
-          }, 5000);
-        })
-        .catch(function() {
-          setStatus('⚠ Could not contact speedtest CGI endpoint.','error');
-          stopProgress(btnId);
-          resetBtn();
-        });
-    }
-
-    var runBtn = root.querySelector('#st-run-btn');
-    if (runBtn) runBtn.addEventListener('click', function(){ runTest(false); });
-    var wgBtn = root.querySelector('#st-wg-btn');
-    if (wgBtn)  wgBtn.addEventListener('click',  function(){ runTest(true); });
-
-    // ── Background poll (auto-refresh every 5 min) ────────────────────────
-    // Remove previous handler if render() is called again (navigate away + back)
-    clearInterval(self._bbPollTimer);
-    clearInterval(self._wgPollTimer);
-    if (self._bgPollFn) { try { poll.remove(self._bgPollFn); } catch(e){} }
-    self._bgPollFn = function() { return self._loadAndRefresh().catch(function(){}); };
-    poll.add(self._bgPollFn, 300);
-
-    // Clean up progress ring intervals if user navigates away mid-test.
-    // Registered once - render() runs again on every navigate-back.
-    if (!window._stUnloadHooked) {
-      window._stUnloadHooked = true;
-      window.addEventListener('beforeunload', function() {
-        Object.keys(_progressIntervals).forEach(function(k) {
-          clearInterval(_progressIntervals[k]);
-        });
-      });
-    }
-
-    return root;
+      var s = Math.max(0, Math.floor((Date.now() - run.started) / 1000));
+      var phase = run.live && PHASES[run.live.phase];
+      el.run.textContent = 'Testing\u2026 ' + Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+      el.sub.textContent = phase ? phase.label + '\u2026' : 'Choosing a server\u2026';
+      // Without live events this is a time estimate, so it never reaches the end.
+      var done = phase ? phase.from + phase.span * Math.min(run.live.progress, 1)
+                       : Math.min(s / SECTIONS[key].estimate, 0.95) ;
+      run.shown = Math.max(run.shown || 0, done);
+      el.fill.style.transform = 'scaleX(' + run.shown + ')';
+    }, this);
   },
 
-  handleSaveApply: null,
-  handleSave:      null,
-  handleReset:     null,
+  _showLive: function(live) {
+    var run = this._run, phase = PHASES[live.phase];
+    if (!run || !phase) return;
+    var tiles = this._state[run.key].el.tiles, t = tiles[phase.tile];
+    if (run.live && run.live.phase !== live.phase) {
+      var prev = tiles[PHASES[run.live.phase].tile];
+      prev.rng.textContent = '\u00a0';
+      prev.tile.classList.remove('st-live');
+      prev.tile.classList.add('st-done');
+    }
+    run.live = live;
+    // The first events of a phase can carry no figure yet.
+    if (live.value > 0) {
+      t.val.textContent = fmtNum(live.value, phase.tile === 'lat' ? 1 : speedDigits(live.value));
+      t.rng.textContent = 'live';
+      t.tile.classList.add('st-live');
+    }
+  },
+
+  // Adopt a test that is in flight, whoever started it.
+  _follow: function(key, ageSeconds) {
+    this._run = {
+      key: key, started: Date.now() - (ageSeconds || 0) * 1000,
+      before: newestKey(this._state[key].rows), live: null, shown: 0, misses: 0
+    };
+    this._draw(key);
+    this._showRun();
+    this._watchRun();
+  },
+
+  _startTest: function(key) {
+    var self = this;
+    this._say(key, 'info', '');
+    KEYS.forEach(function(k) { self._state[k].el.run.disabled = true; });
+    api.json('/cgi-bin/run-speedtest.cgi' + SECTIONS[key].query, 'POST')
+      .then(function(json) {
+        if (json.status !== 'already_running') return self._follow(key, 0);
+        // Scheduled, or started from another tab.
+        var other = SECTIONS[json.type] ? json.type : key;
+        if (other !== key)
+          self._say(key, 'warning', 'A ' + SECTIONS[other].title + ' test is already running. Try again when it finishes.');
+        self._follow(other, json.age);
+      })
+      .catch(function(e) { self._showRun(); self._say(key, 'error', e.message); });
+  },
+
+  _stopWatch: function() {
+    clearInterval(this._tick);
+    clearTimeout(this._pollTimer);
+  },
+
+  _watchRun: function() {
+    var self = this, run = this._run, root = this._root;
+    this._stopWatch();
+    this._tick = setInterval(function() {
+      if (self._run !== run || !root.isConnected) return clearInterval(self._tick);
+      self._showRun();
+    }, 1000);
+
+    // One request at a time, so a loaded router is never sent a backlog.
+    (function next() {
+      self._pollTimer = setTimeout(function() {
+        // Left the page: stop. render() picks the test up again on return.
+        if (self._run !== run || !root.isConnected) return;
+        api.json('/cgi-bin/status.cgi').then(function(st) {
+          if (self._run !== run) return;
+          run.misses = 0;
+          if (!st.running || st.type !== run.key) return self._endRun(run);
+          if (st.phase) { self._showLive(st); self._showRun(); }
+          next();
+        }).catch(function(e) {
+          if (self._run !== run) return;
+          // The line under test is saturated; a few lost polls mean nothing.
+          if (++run.misses < 6) return next();
+          self._closeRun(run);
+          self._say(run.key, 'error', e.message);
+        });
+      }, 1500);
+    })();
+  },
+
+  _closeRun: function(run) {
+    this._stopWatch();
+    this._run = null;
+    this._showRun();
+    this._draw(run.key);
+  },
+
+  _endRun: function(run) {
+    var self = this;
+    return this._refresh().then(function() {
+      if (self._run !== run) return;
+      var key = run.key, sec = SECTIONS[key], rows = self._state[key].rows;
+      self._closeRun(run);
+      if (newestKey(rows) === run.before) {
+        self._say(key, 'error', 'The test ended without a result. Details are in ' + sec.log + '.');
+        return;
+      }
+      var newest = rows[rows.length - 1];
+      if (!newest || !isFail(newest)) {
+        self._say(key, 'success', 'Test complete.');
+        setTimeout(function() { self._say(key, 'success', ''); }, 4000);
+        return;
+      }
+      var svr = newest[SERVER].replace(/^(?:ERROR|TIMEOUT)\s*/, '');
+      if (/\[no-wg-ip\]/.test(svr)) {
+        self._say(key, 'error', 'No WireGuard interface has an IP address, so the test did not run. '
+          + 'Check that the tunnel is connected, or pick the interface under Settings.');
+      } else if (/^TIMEOUT/.test(newest[SERVER])) {
+        self._say(key, 'error', 'The test timed out ' + svr + '. The server may be unreachable on this connection.');
+      } else {
+        self._say(key, 'error', 'The test failed ' + svr + '. Details are in ' + sec.log + '.');
+      }
+    });
+  },
+
+  // ── Clearing ────────────────────────────────────────────────────────────
+  _askClear: function(key) {
+    var self = this, sec = SECTIONS[key];
+    function go(target) {
+      return function() {
+        ui.hideModal();
+        api.json('/cgi-bin/clear-results.cgi?target=' + target, 'POST')
+          .then(function() { return self._refresh(); })
+          .catch(function(e) { self._say(key, 'error', 'Could not clear results: ' + e.message); });
+      };
+    }
+    ui.showModal('Clear results', [
+      E('p', {}, [ 'This permanently deletes the saved history. It cannot be undone.' ]),
+      E('div', { 'class': 'right' }, [
+        E('button', { 'class': 'btn cbi-button', 'click': ui.hideModal }, [ 'Cancel' ]), ' ',
+        E('button', { 'class': 'btn cbi-button cbi-button-negative', 'click': go('both') }, [ 'Clear both' ]), ' ',
+        E('button', { 'class': 'btn cbi-button cbi-button-negative', 'click': go(sec.target) }, [ 'Clear ' + sec.title ])
+      ])
+    ]);
+  },
+
+  // ── Markup ──────────────────────────────────────────────────────────────
+  _section: function(key) {
+    var self = this, sec = SECTIONS[key];
+    var el = { tiles: {}, canvas: {} };
+    var st = this._state[key] = {
+      rows: [], good: [], charts: {}, el: el, open: false, sortCol: TIME, sortAsc: false
+    };
+
+    function dot(c) { return E('span', { 'class': 'st-dot', 'style': '--st-c:var(' + c + ')' }); }
+
+    el.sub = E('div', { 'class': 'st-sub' });
+    el.run = E('button', { 'class': 'btn cbi-button cbi-button-action', 'click': function() { self._startTest(key); } }, [ sec.button ]);
+    el.fill = E('div', { 'class': 'st-bar-fill' });
+    el.bar = E('div', { 'class': 'st-bar', 'hidden': '' }, [ el.fill ]);
+    el.msg = E('div', { 'class': 'st-msg alert-message', 'role': 'status', 'hidden': '' });
+    el.empty = E('div', { 'class': 'st-empty', 'hidden': '' }, [ 'Run a test to start the history.' ]);
+
+    var tiles = E('div', { 'class': 'st-tiles' }, TILES.map(function(t) {
+      var val = E('span', {}, [ '\u2014' ]), rng = E('div', { 'class': 'st-rng' });
+      el.tiles[t.k] = { val: val, rng: rng };
+      var tile = el.tiles[t.k].tile = E('div', { 'class': 'st-tile' + (t.big ? ' st-big' : ''), 'style': '--st-c:var(' + t.c + ')' }, [
+        E('div', { 'class': 'st-lbl' }, [ dot(t.c), t.label ]),
+        E('div', { 'class': 'st-val' }, [ val, E('span', { 'class': 'st-unit' }, [ t.unit ]) ]),
+        rng
+      ]);
+      return tile;
+    }));
+    el.tilesBox = tiles;
+
+    var charts = E('div', { 'class': 'st-charts' }, CHARTS.map(function(def) {
+      el.canvas[def.k] = E('canvas', { 'role': 'img', 'aria-label': sec.title + ': ' + def.title + ' history' });
+      return E('div', { 'class': 'st-chart' + (def.wide ? ' st-wide' : '') }, [
+        E('div', { 'class': 'st-chart-hd' }, [
+          E('span', { 'class': 'st-chart-t' }, [ def.title ]),
+          E('span', {}, def.series.length < 2 ? [] : def.series.map(function(s) {
+            return E('span', { 'class': 'st-key' }, [ dot('--st-' + s[2]), s[0] ]);
+          }))
+        ]),
+        E('div', { 'class': 'st-cv' }, [ el.canvas[def.k] ])
+      ]);
+    }));
+
+    var sorters = [];
+    el.table = E('div', { 'class': 'table st-table', 'id': 'st-' + key + '-table' }, [
+      E('div', { 'class': 'tr table-titles' }, COLUMNS.map(function(c) {
+        var cls = 'th' + (c.left ? ' st-l' : '');
+        if (c.col === undefined) return E('div', { 'class': cls }, [ c.label ]);
+        var btn = E('button', { 'class': 'st-sort' + (c.col === TIME ? ' st-on' : ''), 'click': function() {
+          st.sortAsc = st.sortCol === c.col ? !st.sortAsc : !!c.asc;
+          st.sortCol = c.col;
+          sorters.forEach(function(b) { b.classList.remove('st-on', 'st-asc'); });
+          btn.classList.add('st-on');
+          btn.classList.toggle('st-asc', st.sortAsc);
+          self._drawRows(key);
+        } }, [ c.label ]);
+        sorters.push(btn);
+        return E('div', { 'class': cls }, [ btn ]);
+      }))
+    ]);
+    var scroll = E('div', { 'class': 'st-scroll', 'hidden': '' }, [ el.table ]);
+    el.count = E('span', { 'class': 'st-count' });
+    var toggle = E('button', { 'class': 'st-toggle', 'aria-expanded': 'false', 'click': function() {
+      st.open = !st.open;
+      toggle.setAttribute('aria-expanded', String(st.open));
+      scroll.hidden = !st.open;
+      self._drawRows(key);
+    } }, [ 'History', el.count ]);
+    el.clear = E('button', { 'class': 'btn cbi-button', 'click': function() { self._askClear(key); } }, [ 'Clear\u2026' ]);
+
+    el.body = E('div', { 'class': 'st-body' }, [
+      charts,
+      E('div', { 'class': 'st-res' }, [
+        E('div', { 'class': 'st-res-hd' }, [ toggle, el.clear ]),
+        scroll
+      ])
+    ]);
+    el.sec = E('div', { 'class': 'cbi-section st-sec' }, [
+      E('div', { 'class': 'st-hd' }, [
+        E('div', { 'class': 'st-hd-txt' }, [ E('h3', {}, [ sec.title ]), el.sub ]),
+        el.run
+      ]),
+      el.bar, el.msg, el.empty, tiles, el.body
+    ]);
+    return el.sec;
+  },
+
+  render: function(data) {
+    var self = this;
+
+    // render() runs again when an SPA theme navigates back here.
+    if (this._state) KEYS.forEach(function(key) {
+      var charts = self._state[key].charts;
+      Object.keys(charts).forEach(function(k) { charts[k].destroy(); });
+    });
+    this._stopWatch();
+    this._state = {};
+    this._raw = null;
+    this._run = null;
+
+    this._errEl = E('div', { 'class': 'st-msg alert-message error', 'hidden': '' },
+      [ 'Could not read the results. Log out of LuCI and back in, then reopen this page.' ]);
+    var root = this._root = E('div', { 'class': 'cbi-map st-root' + (isDark() ? ' st-dark' : '') }, [
+      E('style', {}, [ CSS ]),
+      E('h2', {}, [ 'Speedtest' ]),
+      E('div', { 'class': 'cbi-map-descr' }, [ 'Speed, latency and packet loss over time, measured directly and through the VPN tunnel.' ]),
+      this._errEl,
+      this._section('bb'),
+      this._section('wg')
+    ]);
+    KEYS.forEach(this._draw, this);
+    this._apply(data);
+    this._showRun();
+
+    // LuCI attaches the returned node after this function resolves.
+    var tries = 0;
+    (function attached() {
+      if (self._root !== root) return;
+      if (!root.isConnected) { if (++tries < 100) setTimeout(attached, 30); return; }
+      self._applyTheme();
+      loadChartJs().then(function() {
+        if (self._root === root && root.isConnected) self._initCharts();
+      }).catch(function() {
+        root.querySelectorAll('.st-cv').forEach(function(el) { el.textContent = 'Charts could not be loaded.'; });
+      });
+      // A scheduled test, or one started elsewhere, may be in flight.
+      api.json('/cgi-bin/status.cgi').then(function(st) {
+        if (self._root === root && !self._run && st.running && SECTIONS[st.type]) self._follow(st.type, st.age);
+      }).catch(function() {});
+    })();
+
+    // Themes switch mode, palette and accent live, through attributes and
+    // inline properties on <html>.
+    if (this._observer) this._observer.disconnect();
+    var queued = false;
+    this._observer = new MutationObserver(function() {
+      if (!root.isConnected) { self._observer.disconnect(); return; }
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(function() {
+        queued = false;
+        if (!root.isConnected) return;
+        self._applyTheme();
+        self._paintCharts();
+      });
+    });
+    this._observer.observe(document.documentElement, { attributes: true });
+
+    if (this._pollFn) poll.remove(this._pollFn);
+    this._pollFn = function() { return root.isConnected ? self._refresh() : Promise.resolve(); };
+    poll.add(this._pollFn, 300);
+
+    return root;
+  }
 });

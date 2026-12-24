@@ -3,11 +3,26 @@
 		"title": "Speedtest",
 		"order": 90,
 		"action": {
-			"type": "view",
-			"path": "status/speedtest"
+			"type": "firstchild"
 		},
 		"depends": {
 			"acl": [ "luci-app-speedtest" ]
+		}
+	},
+	"admin/status/speedtest/results": {
+		"title": "Results",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "status/speedtest"
+		}
+	},
+	"admin/status/speedtest/settings": {
+		"title": "Settings",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "status/speedtest-settings"
 		}
 	}
 }

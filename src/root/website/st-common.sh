@@ -1,8 +1,85 @@
-# Shared helpers for luci-app-speedtest CGI endpoints.
-# Sourced, not executed.
+# Shared helpers for luci-app-speedtest. Sourced, not executed.
 
+# ── Settings ────────────────────────────────────────────────────────────────
+# Defaults, overridden by /etc/speedtest.conf. Edit that file (or use the
+# Settings tab), not this one.
 ST_CONF="/etc/speedtest.conf"
+BB_SERVERS=""
+WG_SERVERS=""
+WG_IFACE="wgclient1"
+MAX_ROWS=200
+MAX_LOG_LINES=200
+BB_TIMEOUT=90
+WG_TIMEOUT=120
+SCHEDULE_HOURS=0
+SCHEDULE_TARGET="both"
+ST_LIVE=1
+ST_AUTH=1
 [ -r "$ST_CONF" ] && . "$ST_CONF"
+
+ST_LOCK="/tmp/speedtest.lock"
+ST_CHILD="/tmp/speedtest.child"
+ST_STREAM="/tmp/speedtest.stream"    # raw CLI output of the running test
+
+# ── Lock ────────────────────────────────────────────────────────────────────
+# One lock for both connections and for scheduled runs: two tests at once
+# share the line and both report wrong figures.
+#
+# Line 1 is the worker pid ("0" until the worker has started), line 2 the start
+# time, line 3 the type (bb|wg). Created with noclobber, so two concurrent
+# requests cannot both win.
+st_lock_create() {  # st_lock_create <pid> <type>
+    ( set -C; printf '%s\n%s\n%s\n' "$1" "$(date +%s)" "$2" > "$ST_LOCK" ) 2>/dev/null
+}
+
+# Read the lock into ST_L_PID, ST_L_START, ST_L_TYPE and ST_L_AGE.
+# Returns 0 while a test is really running, 1 when there is none or it is stale.
+st_lock_active() {
+    ST_L_PID=""; ST_L_START=""; ST_L_TYPE=""; ST_L_AGE=0
+    [ -f "$ST_LOCK" ] || return 1
+    { read -r ST_L_PID; read -r ST_L_START; read -r ST_L_TYPE; } < "$ST_LOCK" 2>/dev/null
+    # Caught between creation and the write: somebody is just starting.
+    [ -n "$ST_L_START" ] || { ST_L_TYPE="${ST_L_TYPE:-bb}"; return 0; }
+    ST_L_AGE=$(( $(date +%s) - ST_L_START ))
+    if [ "$ST_L_PID" = "0" ]; then
+        [ "$ST_L_AGE" -lt 15 ]
+        return
+    fi
+    if [ "$ST_L_TYPE" = "wg" ]; then _max=$(( WG_TIMEOUT + 30 )); else _max=$(( BB_TIMEOUT + 30 )); fi
+    [ "$ST_L_AGE" -lt "$_max" ] && kill -0 "$ST_L_PID" 2>/dev/null
+}
+
+# Take the lock, clearing a stale one first. Returns 1 when a test is running.
+st_lock_take() {  # st_lock_take <pid> <type>
+    st_lock_create "$1" "$2" && return 0
+    st_lock_active && return 1
+    # Kill the worker and, separately, the speedtest binary it spawned:
+    # killing the wrapper alone would orphan the child.
+    [ -n "$ST_L_PID" ] && [ "$ST_L_PID" != "0" ] && kill "$ST_L_PID" 2>/dev/null
+    _child=$(cat "$ST_CHILD" 2>/dev/null)
+    [ -n "$_child" ] && kill "$_child" 2>/dev/null
+    rm -f "$ST_LOCK" "$ST_CHILD"
+    st_lock_create "$1" "$2" && return 0
+    st_lock_active
+    return 1
+}
+
+# ── WireGuard ───────────────────────────────────────────────────────────────
+# List WireGuard interfaces. Three methods because none is universally
+# available: wg(8) may not be installed, busybox ip may not support
+# "type wireguard", and sysfs DEVTYPE depends on the kernel module.
+st_wg_interfaces() {
+    {
+        wg show interfaces 2>/dev/null | tr ' ' '\n'
+        ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}'
+        for _d in /sys/class/net/*; do
+            [ -r "$_d/uevent" ] || continue
+            grep -q '^DEVTYPE=wireguard$' "$_d/uevent" 2>/dev/null && echo "${_d##*/}"
+        done
+    } | grep -v '^$' | sort -u
+}
+
+# ── CGI ─────────────────────────────────────────────────────────────────────
 
 st_headers() {
     echo "Content-Type: application/json"
@@ -57,37 +134,43 @@ st_locate_sid() {
     return 1
 }
 
-# Session check as a predicate: returns 0 when the caller holds a valid,
-# unexpired LuCI session, otherwise 1 with the reason in $ST_AUTH_ERR.
+# Session check as a predicate: returns 0 when the caller holds a live LuCI
+# session that was granted this app's ACL, otherwise 1 with the reason in
+# $ST_AUTH_ERR. <perm> is "read" or "write", matching
+# /usr/share/rpcd/acl.d/luci-app-speedtest.json.
 # Set ST_AUTH=0 in /etc/speedtest.conf to bypass.
-st_authorised() {
+st_authorised() {  # st_authorised <read|write>
     ST_AUTH_ERR=""
     ST_SID_SRC="none"
     [ "${ST_AUTH:-1}" = "1" ] || return 0
 
     if ! command -v ubus >/dev/null 2>&1; then
         ST_AUTH_ERR="Session check unavailable (ubus missing)"
+    elif ! st_locate_sid; then
+        ST_AUTH_ERR="No session token presented - reload the Speedtest page"
+    elif ! st_valid_sid "$_sid"; then
+        ST_AUTH_ERR="Malformed session token"
+    elif [ "$_sid" = "00000000000000000000000000000000" ]; then
+        # LuCI's placeholder for "not logged in".
+        ST_AUTH_ERR="Not logged in to LuCI"
     else
-        if ! st_locate_sid; then
-            ST_AUTH_ERR="No session token presented - reload the Speedtest page"
-        elif ! st_valid_sid "$_sid"; then
-            ST_AUTH_ERR="Malformed session token"
-        elif [ "$_sid" = "00000000000000000000000000000000" ]; then
-            # LuCI's placeholder for "not logged in".
-            ST_AUTH_ERR="Not logged in to LuCI"
-        elif ! ubus -S call session get "{\"ubus_rpc_session\":\"$_sid\"}" 2>/dev/null | grep -q '"values"'; then
-            ST_AUTH_ERR="Session expired - log in to LuCI again"
-        fi
+        _acc=$(ubus -S call session access "{\"ubus_rpc_session\":\"$_sid\",\"scope\":\"cgi-io\",\"object\":\"speedtest\",\"function\":\"$1\"}" 2>/dev/null)
+        case "$_acc" in
+            *'"access":true'*) return 0 ;;
+            # A session's rights are fixed at login, so the first page load
+            # after an upgrade lands here until the user logs in again.
+            *'"access":false'*) ST_AUTH_ERR="No permission for this action - log out of LuCI and back in" ;;
+            *) ST_AUTH_ERR="Session expired - log in to LuCI again" ;;
+        esac
     fi
 
-    [ -z "$ST_AUTH_ERR" ] && return 0
     echo "[$(date)] auth: $ST_AUTH_ERR (token source: $ST_SID_SRC)" >> "${LOG:-/dev/null}"
     return 1
 }
 
 # Fail-closed wrapper for the JSON endpoints.
-st_require_auth() {
-    st_authorised || st_deny "$ST_AUTH_ERR"
+st_require_auth() {  # st_require_auth <read|write>
+    st_authorised "$1" || st_deny "$ST_AUTH_ERR"
 }
 
 # State-changing endpoints must not be reachable from a plain GET

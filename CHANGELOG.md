@@ -2,6 +2,38 @@
 
 Notable changes to this project. Newest first.
 
+## 1.2.0
+
+After upgrading, log out of LuCI and back in: permissions are fixed at login.
+
+- Show download, upload and latency live while a test runs, with a progress bar
+  driven by the test itself. `ST_LIVE=0` returns to the previous output format.
+- Automatic tests, every 1 to 24 hours, on either connection or both.
+- Settings tab for servers, interface, schedule, time limits and history size.
+- Use one lock for broadband, VPN and scheduled tests. Two could previously run
+  at once and distort each other's results.
+- Check this app's own LuCI permission instead of accepting any login. Read
+  access can view; write access is needed to test, clear or change settings.
+- Pick up a test already in progress when the page is opened.
+- Stop leaving a stray `sleep` process behind after every test.
+- Keep `/etc/speedtest.conf` when `opkg` would replace an unedited copy.
+
+## 1.1.0
+
+- Redesign the page on stock LuCI cards, buttons, tables, alerts and dialogs,
+  with colours taken from the theme. It now follows the active theme's palette,
+  font and rounding, and charts recolour live when the theme changes.
+- Fix tests never being reported as finished once the history reached
+  `MAX_ROWS`. Completion was detected by row count, which stops growing when
+  each new result trims an old one.
+- Fix summary figures staying on screen after the results were cleared.
+- Fix chart tooltips being unreadable on light themes.
+- Scale charts to the data instead of fixed 2000 Mbps / 500 Mbps / 100% axes.
+- Point broadband failures at the broadband log rather than the VPN one.
+- Follow a test already started from another tab instead of refusing.
+- Remove the CDN fallback for Chart.js; only the bundled copy is loaded.
+- Show results without waiting for Chart.js, and skip redraws when nothing changed.
+
 ## 1.0.6
 
 - Fix the "Clear both" button rendering as solid red with invisible text on

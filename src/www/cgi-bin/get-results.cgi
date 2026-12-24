@@ -8,7 +8,7 @@
 LOG="/tmp/speedtest-cgi.log"
 . /root/website/st-common.sh
 
-if ! st_authorised; then
+if ! st_authorised read; then
     echo "Status: 403 Forbidden"
     echo "Content-Type: application/json"
     echo "Cache-Control: no-store"

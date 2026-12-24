@@ -1,0 +1,4 @@
+#!/bin/sh
+# See postinst: keep the live settings across the upgrade whatever opkg decides.
+[ -f /etc/speedtest.conf ] && cp /etc/speedtest.conf /tmp/speedtest.conf.keep
+exit 0

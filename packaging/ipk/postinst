@@ -4,6 +4,13 @@ HEADER="timestamp,server,latency_ms,jitter_ms,packet_loss,download_mbps,upload_m
 
 mkdir -p /root/website
 
+# opkg replaces a conffile it believes is unedited, which would drop server IDs
+# that were baked in at build time. preinst set the old file aside; it wins.
+if [ -f /tmp/speedtest.conf.keep ]; then
+    cp /tmp/speedtest.conf.keep /etc/speedtest.conf
+    rm -f /tmp/speedtest.conf.keep /etc/speedtest.conf-opkg
+fi
+
 for f in /root/website/speedtest-results.csv /root/website/speedtest-wg-results.csv; do
     [ -f "$f" ] || echo "$HEADER" > "$f"
 done
@@ -14,15 +21,20 @@ rm -f /www/speedtest-results.csv /www/speedtest-wg-results.csv
 
 # Clear locks left behind by the previous version
 rm -f /tmp/speedtest-bb.lock /tmp/speedtest-wg.lock /tmp/speedtest.lock \
-      /tmp/speedtest-bb.child /tmp/speedtest-wg.child
+      /tmp/speedtest-bb.child /tmp/speedtest-wg.child /tmp/speedtest.child /tmp/speedtest.stream
 
 # Reload rpcd so the ACL is picked up
 /etc/init.d/rpcd reload 2>/dev/null || true
+
+# Put the scheduled test (if one is configured) back into the crontab.
+/root/website/speedtest-schedule.sh || true
 
 echo ""
 echo "======================================================"
 echo " luci-app-speedtest @VERSION@ installed"
 echo " Open: LuCI -> Status -> Speedtest"
+echo " Upgrading? Log out of LuCI and back in first, so your"
+echo " session picks up the new permissions."
 echo ""
 echo " Settings now live in /etc/speedtest.conf (server IDs,"
 echo " timeouts, retention). It is a conffile, so your edits"

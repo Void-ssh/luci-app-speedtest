@@ -15,8 +15,11 @@ Adds a **Status → Speedtest** page. No other LuCI pages are modified.
 - One-click broadband and WireGuard tests from the LuCI status page
 - Persistent CSV history with charts for speed, latency/jitter and packet loss
 - Separate history and statistics for each connection, side by side
-- Live progress ring while a test runs, with a server-side watchdog so a hung
-  test can't wedge the UI
+- Live speeds while a test runs, with a server-side watchdog so a hung test
+  can't wedge the UI
+- Optional automatic tests, from hourly to once a day
+- Settings tab for servers, schedule, time limits and history size
+- Drawn with stock LuCI widgets and the active theme's own colours
 - Failures are recorded, not silently dropped — timeouts and errors appear as
   rows with the server that was tried, so a gap in the chart always has a reason
 - Chart.js is bundled locally, so the dashboard still renders when the WAN or
@@ -47,10 +50,10 @@ Download the file matching your OpenWrt version from
 
 ```sh
 # OpenWrt 21.02 - 24.10
-opkg install ./luci-app-speedtest_1.0.6_all.ipk
+opkg install ./luci-app-speedtest_1.2.0_all.ipk
 
 # OpenWrt 25.12 and newer
-apk add --allow-untrusted ./luci-app-speedtest-1.0.6-r1.apk
+apk add --allow-untrusted ./luci-app-speedtest-1.2.0-r1.apk
 ```
 
 `--allow-untrusted` is needed because the package isn't signed with a key your
@@ -80,7 +83,14 @@ otherwise confuse the parser.
 
 ## Configuration
 
-Everything lives in `/etc/speedtest.conf`. Your edits survive package upgrades:
+Use **Status → Speedtest → Settings**, or edit `/etc/speedtest.conf` directly;
+both change the same file. `ST_AUTH` can only be changed in the file. After
+changing the schedule by hand, run `/root/website/speedtest-schedule.sh` to
+update cron.
+
+Every automatic test transfers real data, often more than 1 GB on a fast line.
+
+Your edits survive package upgrades:
 on `.ipk` it's registered as a conffile, and on `.apk` the package owns
 `speedtest.conf.default` and only seeds the live file when it's missing.
 
@@ -92,7 +102,10 @@ MAX_ROWS=200               # CSV rows kept per connection
 MAX_LOG_LINES=200
 BB_TIMEOUT=90              # seconds before a broadband test is killed
 WG_TIMEOUT=120
-ST_AUTH=1                  # 1 = require a LuCI session on all endpoints
+SCHEDULE_HOURS=0           # 0 = off, or 1 2 3 4 6 8 12 24
+SCHEDULE_TARGET="both"     # bb, wg or both
+ST_LIVE=1                  # 0 = no live speeds, plain CLI output
+ST_AUTH=1                  # 1 = require a LuCI login with access to this app
 ```
 
 Both server lists default to empty, which lets the CLI pick the nearest server
@@ -118,7 +131,7 @@ After editing, reload the page — the config is read at the start of each test.
 
 ## How it works
 
-The LuCI view is a client-side JavaScript page that talks to three CGI scripts
+The LuCI view is a client-side JavaScript page that talks to CGI scripts
 under `/www/cgi-bin`. Those scripts validate the caller's LuCI session, then
 hand off to `speedtest-log.sh`, which runs the Ookla binary, parses its CSV
 output and appends a row.
@@ -127,7 +140,7 @@ output and appends a row.
 LuCI view (speedtest.js)
     │  fetch() + session token
     ▼
-/www/cgi-bin/{run-speedtest,clear-results,get-results}.cgi
+/www/cgi-bin/{run-speedtest,status,get-results,clear-results,settings}.cgi
     │  st-common.sh: session check, POST enforcement, input whitelisting
     ▼
 /root/website/speedtest-log.sh
@@ -141,6 +154,11 @@ A few implementation details that are less obvious than they look:
 - **The Ookla CLI aborts via `SIGABRT` after printing its result**, so naive
   command substitution or a plain redirect loses the output. Results are drained
   through a named FIFO with an explicit reader.
+- **One lock covers both connections and scheduled runs.** Two tests at once
+  would share the line and both report wrong figures. A scheduled test that finds
+  the lock taken is skipped and logged.
+- **Live speeds come from `--format=jsonl`**, which streams one event per line.
+  If your CLI build misbehaves with it, turn off "Live speeds" in Settings.
 - **Its throughput fields are bytes per second**, not bits — divide by 125000
   for Mbps, not 1000000.
 - **Tests outlive the CGI process** that started them. uhttpd reaps CGI children
@@ -151,8 +169,11 @@ A few implementation details that are less obvious than they look:
 
 ### Authentication
 
-All three endpoints require a valid LuCI session, checked with
-`ubus call session get`. The two that change state also require `POST`.
+Every endpoint requires a LuCI session holding this app's ACL, checked with
+`ubus call session access`. Viewing needs the `read` permission; running tests,
+clearing results and saving settings need `write`, and also require `POST`. LuCI
+fixes a session's permissions at login, so after installing or upgrading, log
+out and back in once.
 
 Getting a session token to a bare CGI script under uhttpd is more awkward than
 it looks: LuCI's `sysauth` cookie is scoped to `Path=/cgi-bin/luci` and marked
@@ -238,4 +259,3 @@ GPL-2.0. Chart.js is bundled under the MIT licence.
 
 The Ookla Speedtest CLI is **not** included and is not covered by this licence —
 it's proprietary software with its own terms, which you accept when you run it.
-<img width="1637" height="1194" alt="image" src="https://github.com/user-attachments/assets/edcbe317-fabc-497c-95fb-203351339c71" />

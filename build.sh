@@ -45,14 +45,14 @@ build_ipk() {
     rm -f "$root/data/etc/speedtest.conf.default"
     cp "$CONF_SRC" "$root/data/etc/speedtest.conf"
     cp packaging/ipk/control packaging/ipk/conffiles \
-       packaging/ipk/postinst packaging/ipk/prerm "$root/ctl/"
+       packaging/ipk/preinst packaging/ipk/postinst packaging/ipk/prerm "$root/ctl/"
     sed -i "s/@VERSION@/$VERSION/g" "$root/ctl/postinst"
 
     size=$(du -sb "$root/data" | cut -f1)
     sed -i "s/^Installed-Size: .*/Installed-Size: $size/" "$root/ctl/control"
 
-    chmod 755 "$root/ctl/postinst" "$root/ctl/prerm" \
-              "$root/data/root/website/speedtest-log.sh" "$root/data/www/cgi-bin/"*.cgi
+    chmod 755 "$root/ctl/preinst" "$root/ctl/postinst" "$root/ctl/prerm" \
+              "$root/data/root/website/speedtest-log.sh" "$root/data/root/website/speedtest-schedule.sh" "$root/data/www/cgi-bin/"*.cgi
     chmod 644 "$root/data/root/website/st-common.sh" "$root/data/etc/speedtest.conf"
 
     find "$root" -exec touch -d "$STAMP" {} +
@@ -86,7 +86,7 @@ build_apk() {
     done
 
     chmod 755 "$root/ctl/".* 2>/dev/null || true
-    chmod 755 "$root/data/root/website/speedtest-log.sh" "$root/data/www/cgi-bin/"*.cgi
+    chmod 755 "$root/data/root/website/speedtest-log.sh" "$root/data/root/website/speedtest-schedule.sh" "$root/data/www/cgi-bin/"*.cgi
     chmod 644 "$root/data/root/website/st-common.sh" "$root/data/etc/speedtest.conf.default"
 
     find "$root" -exec touch -d "$STAMP" {} +

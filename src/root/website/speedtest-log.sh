@@ -2,31 +2,39 @@
 export HOME=/root
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin:/root
 
-# ── Settings ────────────────────────────────────────────────────────────────
-# Defaults below are overridden by /etc/speedtest.conf, which is a conffile
-# and therefore survives package upgrades. Edit that file, not this one.
-BB_SERVERS=""
-WG_SERVERS=""
-WG_IFACE="wgclient1"
-MAX_ROWS=200
-MAX_LOG_LINES=200
-BB_TIMEOUT=90
-WG_TIMEOUT=120
-[ -r /etc/speedtest.conf ] && . /etc/speedtest.conf
+. /root/website/st-common.sh
 
 HEADER="timestamp,server,latency_ms,jitter_ms,packet_loss,download_mbps,upload_mbps,result_url"
 
+#   speedtest-log.sh               test broadband
+#   speedtest-log.sh --wg          test the WireGuard tunnel
+#   speedtest-log.sh --scheduled   test whatever SCHEDULE_TARGET names (cron)
+#   --locked                       the caller already holds the lock
 WG=0
+LOCKED=0
+SCHEDULED=0
 for arg in "$@"; do
-    case "$arg" in --wg) WG=1 ;; esac
+    case "$arg" in
+        --wg)        WG=1 ;;
+        --locked)    LOCKED=1 ;;
+        --scheduled) SCHEDULED=1 ;;
+    esac
 done
 
+if [ "$SCHEDULED" = "1" ]; then
+    case "$SCHEDULE_TARGET" in bb|both) "$0" ;; esac
+    case "$SCHEDULE_TARGET" in wg|both) "$0" --wg ;; esac
+    exit 0
+fi
+
 if [ "$WG" = "1" ]; then
+    TYPE="wg"
     DATAFILE="/root/website/speedtest-wg-results.csv"
     LOG="/tmp/speedtest-wg-cgi.log"
     TIMEOUT="$WG_TIMEOUT"
     SERVER_LIST="$WG_SERVERS"
 else
+    TYPE="bb"
     DATAFILE="/root/website/speedtest-results.csv"
     LOG="/tmp/speedtest-cgi.log"
     TIMEOUT="$BB_TIMEOUT"
@@ -39,10 +47,23 @@ mkdir -p /root/website
 log()    { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 record() { echo "$(date '+%Y-%m-%d %H:%M:%S'),$1,0,0,0,0,0," >> "$DATAFILE"; }
 
+if [ "$LOCKED" = "1" ]; then
+    # The CGI reserved the lock with pid 0; put the real pid in it.
+    printf '%s\n%s\n%s\n' "$$" "$(date +%s)" "$TYPE" > "$ST_LOCK"
+elif ! st_lock_take "$$" "$TYPE"; then
+    log "skipped: a $ST_L_TYPE test is already running"
+    exit 0
+fi
+
 FIFO="/tmp/st_fifo_$$"
-TMPFILE="/tmp/st_out_$$"
-cleanup() { rm -f "$FIFO" "$TMPFILE" "${ST_CHILDFILE:-/dev/null}"; }
-trap cleanup EXIT INT TERM
+# Only while the lock is still ours: a worker reaped as stale must not take
+# down the lock of the test that replaced it.
+cleanup() {
+    rm -f "$FIFO"
+    [ "$(head -n 1 "$ST_LOCK" 2>/dev/null)" = "$$" ] && rm -f "$ST_STREAM" "$ST_CHILD" "$ST_LOCK"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
 # ── Bind address (VPN only) ─────────────────────────────────────────────────
 BIND_OPT=""
@@ -59,22 +80,10 @@ if [ "$WG" = "1" ]; then
         ip -4 addr show "$1" 2>/dev/null | awk '/inet /{print $2; exit}' | cut -d/ -f1
     }
 
-    # List WireGuard interfaces. Three methods because none is universally
-    # available: wg(8) may not be installed, busybox ip may not support
-    # "type wireguard", and sysfs DEVTYPE depends on the kernel module.
-    wg_interfaces() {
-        wg show interfaces 2>/dev/null | tr ' ' '\n'
-        ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}'
-        for _d in /sys/class/net/*; do
-            [ -r "$_d/uevent" ] || continue
-            grep -q '^DEVTYPE=wireguard$' "$_d/uevent" 2>/dev/null && echo "${_d##*/}"
-        done
-    }
-
     WG_IP=$(iface_ip "$WG_IFACE")
 
     if [ -z "$WG_IP" ]; then
-        for _if in $(wg_interfaces | grep -v '^$' | sort -u); do
+        for _if in $(st_wg_interfaces); do
             _ip=$(iface_ip "$_if")
             if [ -n "$_ip" ]; then
                 log "note: $WG_IFACE has no IPv4 address, using $_if instead"
@@ -87,7 +96,7 @@ if [ "$WG" = "1" ]; then
 
     if [ -z "$WG_IP" ]; then
         record "ERROR [no-wg-ip]"
-        _found=$(wg_interfaces | grep -v '^$' | sort -u | tr '\n' ' ')
+        _found=$(st_wg_interfaces | tr '\n' ' ')
         log "ERROR: no WireGuard interface has an IPv4 address."
         log "       configured WG_IFACE=$WG_IFACE; interfaces present: ${_found:-none}"
         log "       Is the tunnel connected? Set WG_IFACE in /etc/speedtest.conf."
@@ -127,24 +136,37 @@ if ! mkfifo "$FIFO" 2>/dev/null; then
     exit 1
 fi
 
-cat < "$FIFO" > "$TMPFILE" &
+cat < "$FIFO" > "$ST_STREAM" &
 READER=$!
 
+# With ST_LIVE the CLI streams one JSON event per line, which status.cgi reads
+# while the test runs; the last event is the result. ST_LIVE=0 is the plain
+# CSV output used up to 1.0.6, for CLI builds where streaming misbehaves.
+if [ "$ST_LIVE" = "1" ]; then
+    FORMAT_OPT="--format=jsonl --progress=yes"
+else
+    FORMAT_OPT="--format=csv --progress=no"
+fi
+
 /root/speedtest \
-    --format=csv --accept-license --accept-gdpr --progress=no \
+    $FORMAT_OPT --accept-license --accept-gdpr \
     $BIND_OPT $SERVER_OPT > "$FIFO" 2>>"$LOG" &
 ST_PID=$!
 
-# Publish the child pid so the CGI can reap it when clearing a stale lock.
-[ -n "$ST_CHILDFILE" ] && echo "$ST_PID" > "$ST_CHILDFILE"
+# Publish the child pid so a stale lock can reap it.
+echo "$ST_PID" > "$ST_CHILD"
 
-# Watchdog - shell-based, no reliance on the BusyBox timeout applet.
-( sleep "$TIMEOUT"
+# Watchdog - shell-based, no reliance on the BusyBox timeout applet. The trap
+# takes the sleep down with it; otherwise every test leaves one behind.
+( trap 'kill "$_s" 2>/dev/null; exit 0' TERM
+  sleep "$TIMEOUT" &
+  _s=$!
+  wait "$_s"
   if kill -0 "$ST_PID" 2>/dev/null; then
       log "watchdog: killing $ST_PID after ${TIMEOUT}s"
       kill "$ST_PID" 2>/dev/null
   fi
-) &
+) > /dev/null 2>&1 &
 WD_PID=$!
 
 wait "$ST_PID"
@@ -152,10 +174,25 @@ EXIT=$?
 kill "$WD_PID" 2>/dev/null
 wait "$WD_PID" 2>/dev/null
 
+# Let the reader drain what is left in the pipe before stopping it.
+if [ "$ST_LIVE" = "1" ]; then
+    for _i in 1 2; do
+        grep -q '"type":"result"' "$ST_STREAM" 2>/dev/null && break
+        kill -0 "$READER" 2>/dev/null || break
+        [ "$EXIT" = "143" ] && break
+        sleep 1
+    done
+fi
 kill "$READER" 2>/dev/null
 wait "$READER" 2>/dev/null
 
-RAW=$(cat "$TMPFILE" 2>/dev/null)
+if [ "$ST_LIVE" = "1" ]; then
+    RAW=$(grep '"type":"result"' "$ST_STREAM" 2>/dev/null | tail -n 1)
+    # The CLI reports its own errors as log events on stdout.
+    [ -n "$RAW" ] || grep '"level":"error"' "$ST_STREAM" 2>/dev/null | tail -n 3 >> "$LOG"
+else
+    RAW=$(cat "$ST_STREAM" 2>/dev/null)
+fi
 log "exit=$EXIT raw=$RAW"
 
 TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
@@ -178,7 +215,8 @@ fi
 # The splitter is quote-aware: commas inside quoted fields are protected
 # first (US separator \037), then folded to spaces so they cannot corrupt
 # our own flat CSV.
-PARSED=$(printf '%s\n' "$RAW" | tr -d '\r' | awk -F',' '
+parse_csv() {
+    awk -F',' '
 NR==1 {
     line=""; inq=0; n=length($0)
     for (i = 1; i <= n; i++) {
@@ -195,7 +233,69 @@ NR==1 {
         (f[6] + 0) / 125000, (f[7] + 0) / 125000,
         f[10]
     exit
-}')
+}'
+}
+
+# The same seven lines out of a jsonl result event. Every object read here is
+# cut out by its own key first, so equal field names elsewhere in the event
+# (there are several "name" and "latency") cannot be picked up by mistake.
+parse_json() {
+    awk '
+function obj(k,   p, t, i, c, d, q) {        # body of "k":{...}, nesting-aware
+    p = index($0, "\"" k "\":{")
+    if (!p) return ""
+    t = substr($0, p + length(k) + 3)
+    d = 0; q = 0
+    for (i = 1; i <= length(t); i++) {
+        c = substr(t, i, 1)
+        if (q) { if (c == "\\") i++; else if (c == "\"") q = 0; continue }
+        if (c == "\"") q = 1
+        else if (c == "{") d++
+        else if (c == "}" && --d == 0) return substr(t, 1, i)
+    }
+    return ""
+}
+function num(t, k) {
+    if (!match(t, "\"" k "\":-?[0-9][0-9.eE+-]*")) return ""
+    return substr(t, RSTART + length(k) + 3, RLENGTH - length(k) - 3)
+}
+function str(t, k,   p, i, c, o) {
+    p = index(t, "\"" k "\":\"")
+    if (!p) return ""
+    t = substr(t, p + length(k) + 4)
+    o = ""
+    for (i = 1; i <= length(t); i++) {
+        c = substr(t, i, 1)
+        if (c == "\"") break
+        if (c == "\\") {
+            c = substr(t, ++i, 1)
+            if (c == "u") { i += 4; c = "?" }
+            else if (c != "/") c = " "
+        }
+        o = o ((c == ",") ? " " : c)
+    }
+    return o
+}
+NR==1 {
+    ping = obj("ping"); srv = obj("server"); res = obj("result")
+    name = str(srv, "name"); loc = str(srv, "location")
+    if (name != "" && loc != "") name = name " - " loc
+    loss = num($0, "packetLoss")
+    printf "%s\n%.2f\n%.2f\n%s\n%.2f\n%.2f\n%s\n",
+        name, num(ping, "latency"), num(ping, "jitter"),
+        (length(loss) ? sprintf("%.2f", loss) : "N/A"),
+        (num(obj("download"), "bandwidth") + 0) / 125000,
+        (num(obj("upload"), "bandwidth") + 0) / 125000,
+        str(res, "url")
+    exit
+}'
+}
+
+if [ "$ST_LIVE" = "1" ]; then
+    PARSED=$(printf '%s\n' "$RAW" | tr -d '\r' | parse_json)
+else
+    PARSED=$(printf '%s\n' "$RAW" | tr -d '\r' | parse_csv)
+fi
 
 { IFS= read -r SERVER
   IFS= read -r LATENCY
