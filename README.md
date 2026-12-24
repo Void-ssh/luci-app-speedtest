@@ -8,6 +8,11 @@ you happened to run a test.
 
 Adds a **Status → Speedtest** page. No other LuCI pages are modified.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img src="docs/screenshots/overview-light.png" alt="Speedtest page with the latest broadband results and charts of speed, latency, jitter and packet loss">
+</picture>
+
 ---
 
 ## Features
@@ -25,6 +30,28 @@ Adds a **Status → Speedtest** page. No other LuCI pages are modified.
 - Chart.js is bundled locally, so the dashboard still renders when the WAN or
   the VPN is down — which is exactly when you want to look at it
 - All endpoints require a valid LuCI session
+
+## Screenshots
+
+Shown with sample data and the Footstrap theme. The page takes its look from
+whichever LuCI theme you use.
+
+**Live speeds while a test runs**
+
+![A broadband test in progress, showing the current download speed](docs/screenshots/live.png)
+
+**Settings**
+
+![Settings tab with schedule, servers and time limits](docs/screenshots/settings.png)
+
+<details>
+<summary><b>Full page and phone layout</b></summary>
+
+![Full page with separate broadband and WireGuard sections](docs/screenshots/full-page.png)
+
+<img src="docs/screenshots/phone.png" width="320" alt="The same page on a phone">
+
+</details>
 
 ## Requirements
 
