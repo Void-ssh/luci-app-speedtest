@@ -20,8 +20,10 @@ Adds a **Status → Speedtest** page. No other LuCI pages are modified.
 - One-click broadband and WireGuard tests from the LuCI status page
 - Persistent CSV history with charts for speed, latency/jitter and packet loss
 - Separate history and statistics for each connection, side by side
-- Live speeds while a test runs, with a server-side watchdog so a hung test
-  can't wedge the UI
+- Download and upload dials that sweep live while a test runs, with a
+  server-side watchdog so a hung test can't wedge the UI
+- Every result shown against your own usual range, so you can tell a bad day
+  from a normal one
 - Optional automatic tests, from hourly to once a day
 - Settings tab for servers, schedule, time limits and history size
 - Drawn with stock LuCI widgets and the active theme's own colours
@@ -77,10 +79,10 @@ Download the file matching your OpenWrt version from
 
 ```sh
 # OpenWrt 21.02 - 24.10
-opkg install ./luci-app-speedtest_1.2.0_all.ipk
+opkg install ./luci-app-speedtest_1.3.0_all.ipk
 
 # OpenWrt 25.12 and newer
-apk add --allow-untrusted ./luci-app-speedtest-1.2.0-r1.apk
+apk add --allow-untrusted ./luci-app-speedtest-1.3.0-r1.apk
 ```
 
 `--allow-untrusted` is needed because the package isn't signed with a key your

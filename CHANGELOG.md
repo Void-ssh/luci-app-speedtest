@@ -2,6 +2,17 @@
 
 Notable changes to this project. Newest first.
 
+## 1.3.0
+
+- Show download and upload on dials, which sweep live while a test runs.
+- Mark the usual range (where four out of five tests land) and the average next
+  to the latest result, so an unusual one stands out. Shown from five tests on.
+- Show latency, jitter and packet loss as strips against their own usual range.
+- Stronger colours in the charts, still mixed from the active theme's palette.
+- Draw packet loss as bars, and say how many tests saw any.
+- Add speed bars to the history table, so slow tests are easy to spot.
+- Remove the page heading and the "Test complete" banner, which moved the page.
+
 ## 1.2.0
 
 After upgrading, log out of LuCI and back in: permissions are fixed at login.
