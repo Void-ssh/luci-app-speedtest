@@ -21,7 +21,7 @@ echo "Content-Type: text/plain; charset=utf-8"
 echo "Cache-Control: no-store"
 echo ""
 
-HEADER="timestamp,server,latency_ms,jitter_ms,packet_loss,download_mbps,upload_mbps,result_url"
+HEADER="timestamp,server,latency_ms,jitter_ms,packet_loss,download_mbps,upload_mbps,result_url,download_latency_ms,upload_latency_ms"
 
 emit() {  # emit <marker> <file>
     echo "$1"

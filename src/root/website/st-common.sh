@@ -1,5 +1,7 @@
 # Shared helpers for luci-app-speedtest. Sourced, not executed.
 
+ST_VERSION="@VERSION@"    # stamped by build.sh
+
 # ── Settings ────────────────────────────────────────────────────────────────
 # Defaults, overridden by /etc/speedtest.conf. Edit that file (or use the
 # Settings tab), not this one.
@@ -62,6 +64,16 @@ st_lock_take() {  # st_lock_take <pid> <type>
     st_lock_create "$1" "$2" && return 0
     st_lock_active
     return 1
+}
+
+# ── IPv4 pinning ────────────────────────────────────────────────────────────
+# See speedtest-log.sh. Every line we add to /etc/hosts carries the tag.
+ST_HOSTS="/etc/hosts"
+ST_HOSTS_TAG="# luci-app-speedtest"
+ST_IPV4_HOSTS="/root/website/speedtest-ipv4-hosts"
+st_unpin() {
+    grep -q "$ST_HOSTS_TAG\$" "$ST_HOSTS" 2>/dev/null && sed -i "/$ST_HOSTS_TAG\$/d" "$ST_HOSTS"
+    return 0
 }
 
 # ── WireGuard ───────────────────────────────────────────────────────────────

@@ -2,6 +2,29 @@
 
 Notable changes to this project. Newest first.
 
+## 1.4.2
+
+- Show bufferbloat: how much the latency rises while the line is busy. It has
+  its own strip with a grade from A+ to F, a column in the history table, and a dashed
+  "Under load" line in the latency chart. Older results have no figure for it,
+  and it needs "Live speeds" to be on.
+- Colour latency, bufferbloat, jitter and packet loss by how good they are, from
+  green through amber to red. The history table colours only what stands out.
+- Fix VPN tests failing with "Cannot open socket" against pinned servers that
+  have both IPv4 and IPv6 addresses. The CLI chose IPv6, which a tunnel with
+  only an IPv4 address cannot use. Such a server is now tested over IPv4, using
+  an `/etc/hosts` entry that exists only while the test runs. Speedtest CLI 1.3.0
+  no longer has this problem; the fix is for 1.2.0.
+- Count only the tests that report packet loss when saying how many saw any.
+- Say so when Ookla refuses a test because there were too many, instead of
+  reporting it as a failure of the server.
+- Keep the VPN log readable. Every successful test could add dozens of harmless
+  `bind(...)` lines, which pushed older tests out.
+- Show upload in blue instead of blue to violet, and jitter in teal.
+- Show the app and CLI versions at the foot of the page, with a note when the
+  browser is still using an older copy of it.
+- Point the install instructions to Speedtest CLI 1.3.0. 1.2.0 still works.
+
 ## 1.3.0
 
 - Show download and upload on dials, which sweep live while a test runs.

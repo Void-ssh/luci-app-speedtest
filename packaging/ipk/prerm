@@ -4,5 +4,7 @@ rm -f /tmp/speedtest-bb.lock /tmp/speedtest-wg.lock \
       /tmp/speedtest-bb.child /tmp/speedtest-wg.child \
       /tmp/speedtest.lock /tmp/speedtest.child /tmp/speedtest.stream
 /root/website/speedtest-schedule.sh --remove 2>/dev/null
+rm -f /root/website/speedtest-ipv4-hosts
+grep -q '# luci-app-speedtest$' /etc/hosts && sed -i '/# luci-app-speedtest$/d' /etc/hosts
 echo "luci-app-speedtest removed. CSV data in /root/website/ preserved."
 exit 0

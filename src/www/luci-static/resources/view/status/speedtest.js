@@ -4,6 +4,10 @@
 'require ui';
 'require speedtest.api as api';
 
+// Stamped by build.sh. This is the copy the browser loaded, which after an
+// upgrade can be older than what is on the router.
+var VERSION = '@VERSION@';
+
 // Bundled copy only. Falling back to a CDN would run third-party script inside
 // an authenticated router page, and the file always ships with the package.
 var chartJsPromise = null;
@@ -45,7 +49,7 @@ var CSS = `
   --st-ul:     var(--primary-color-high, #0969da);
   --st-lat:    var(--warn-color-high, #946300);
   --st-bad:    var(--error-color-high, #cf222e);
-  --st-jit:    #8250df;
+  --st-jit:    #0f7f8a;
   --st-r: 8px;
 }
 .st-root.st-dark {
@@ -60,19 +64,18 @@ var CSS = `
   --st-ul:     var(--primary-color-high, #569df5);
   --st-lat:    var(--warn-color-high, #c79128);
   --st-bad:    var(--error-color-high, #ea7a74);
-  --st-jit:    #b48cf2;
+  --st-jit:    #45b3b8;
 }
 /* Each speed runs through a two-colour sweep. Fallback: one flat colour. */
 .st-root, .st-root.st-dark {
   --st-dla: var(--st-dl); --st-dlb: var(--st-dl);
   --st-ula: var(--st-ul); --st-ulb: var(--st-ul);
 }
-/* No purple or teal in the export set: mix them, so they follow the palette. */
+/* No teal in the export set: mix it, so it follows the palette. */
 @supports (color: color-mix(in oklch, red, blue)) {
   .st-root, .st-root.st-dark {
-    --st-jit: color-mix(in oklch, var(--st-ul), var(--st-bad));
-    --st-dla: color-mix(in oklch, var(--st-dl) 50%, var(--st-ul));
-    --st-ulb: color-mix(in oklch, var(--st-ul) 50%, var(--st-bad));
+    --st-jit: color-mix(in oklch, var(--st-dl) 50%, var(--st-ul));
+    --st-dla: var(--st-jit);
   }
 }
 /* Themes tune these colours for text; a wide stroke can carry more of them. */
@@ -80,8 +83,8 @@ var CSS = `
   .st-root, .st-root.st-dark {
     --st-dla: oklch(from color-mix(in oklch, var(--st-dl) 50%, var(--st-ul)) l calc(c * 1.25) h);
     --st-dlb: oklch(from var(--st-dl) calc(l * 1.08) calc(c * 1.35) h);
-    --st-ula: oklch(from var(--st-ul) l calc(c * 1.2) h);
-    --st-ulb: oklch(from color-mix(in oklch, var(--st-ul) 50%, var(--st-bad)) l calc(c * 1.35) h);
+    --st-ula: oklch(from var(--st-ul) calc(l * .84) calc(c * 1.25) calc(h + 4));
+    --st-ulb: oklch(from var(--st-ul) calc(l * 1.08) calc(c * 1.05) calc(h - 14));
   }
 }
 
@@ -146,16 +149,17 @@ var CSS = `
 .st-name path { stroke: var(--st-c); stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; }
 .st-dial .st-rng { margin-top: 8px; min-height: 1.4em; text-align: center; }
 
-.st-strips { display: grid; gap: 18px; }
+.st-strips { display: grid; gap: 12px; }
 .st-strip-hd { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; color: var(--st-text); }
 .st-strip .st-num { font-size: 1.3rem; }
+.st-grade { color: var(--st-c); font-weight: 700; margin-left: 8px; }
 .st-strip .st-unit { font-size: .82rem; margin-left: 3px; }
 .st-rail { position: relative; height: 6px; margin: 7px 6px 0; border-radius: 3px; background: var(--st-inset); }
 .st-rail::before { content: ""; position: absolute; inset: 0 -6px; border-radius: 3px; background: var(--st-inset); }
 .st-rail > * { position: absolute; top: 0; bottom: 0; }
-.st-rail .st-span { left: calc(var(--lo) * 1%); width: calc((var(--hi) - var(--lo)) * 1%); background: var(--st-c); opacity: .38; border-radius: 3px; }
+.st-rail .st-span { left: calc(var(--lo) * 1%); width: calc((var(--hi) - var(--lo)) * 1%); background: var(--st-usual, var(--st-c)); opacity: .45; border-radius: 3px; }
 .st-rail .st-pin { left: calc(var(--v) * 1% - 7px); width: 14px; height: 14px; top: -4px; bottom: auto; box-sizing: border-box; border-radius: 50%;
-  background: var(--st-c); border: 3px solid var(--st-panel); transition: left .9s cubic-bezier(.3, .8, .3, 1); }
+  background: var(--st-c); border: 3px solid var(--st-panel); transition: left .9s cubic-bezier(.3, .8, .3, 1), background-color .9s; }
 .st-rng span + span::before { content: ", "; }
 .st-strip .st-rng { margin-top: 6px; font-size: .9em; }
 .st-solo .st-band, .st-solo .st-notch, .st-solo .st-span, .st-none .st-pin, .st-none .st-knob { display: none; }
@@ -164,7 +168,7 @@ var CSS = `
 .st-running .st-meter { opacity: .45; }
 .st-running .st-meter.st-live, .st-running .st-meter.st-done { opacity: 1; }
 .st-running .st-arc, .st-running .st-knob { transition: 1.5s linear; transition-property: stroke-dashoffset, transform; }
-.st-running .st-pin { transition: left .6s; }
+.st-running .st-pin { transition: left .6s, background-color .6s; }
 
 .st-charts { display: grid; grid-template-columns: 1fr 1fr; gap: 26px 28px; margin-top: 26px; }
 .st-chart { min-width: 0; }
@@ -172,6 +176,7 @@ var CSS = `
 .st-chart-hd { display: flex; justify-content: space-between; gap: 4px 14px; flex-wrap: wrap; margin-bottom: 8px; }
 .st-chart-t { color: var(--st-text); font-weight: 600; }
 .st-key { display: inline-flex; align-items: center; gap: 6px; color: var(--st-dim); margin-left: 14px; }
+.st-keys { margin-left: -14px; }    /* cancels the first key's margin when the line wraps */
 .st-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .st-note { color: var(--st-dim); }
 .st-cv { position: relative; height: 140px; }
@@ -198,7 +203,6 @@ var CSS = `
 .st-table .tr:last-child .td { border-radius: 0; }
 .st-table .tr.st-err .td { color: var(--st-dim); }
 .st-table .st-fail { color: var(--st-bad); }
-.st-table .st-warn { color: var(--st-lat); }
 /* Speed cells carry a bar, so bad days stand out while scrolling. */
 .st-table .td.st-cell { position: relative; }
 .st-cell::before { content: ""; position: absolute; right: 10px; bottom: 4px; height: 3px; width: calc(var(--w) * .01 * (100% - 20px));
@@ -210,12 +214,14 @@ var CSS = `
 .st-sort.st-on { color: var(--st-text); }
 .st-table .st-sort.st-on::after, .st-table .th > .st-sort.st-on::before { opacity: 1; }
 .st-l > .st-sort.st-asc::after, .th:not(.st-l) > .st-sort.st-asc::before { content: "\\2191"; }
+.st-about { margin-top: 14px; text-align: center; color: var(--st-dim); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.st-about strong { color: var(--st-lat); font-weight: 600; }
 .st-empty { color: var(--st-dim); padding: 26px 16px; text-align: center; background: var(--st-inset); border-radius: var(--st-r); }
 
 /* Named, because each dial is a container of its own. */
 @container st-page (max-width: 760px) {
   .st-now { grid-template-columns: 1fr 1fr; gap: 20px 16px; }
-  .st-strips { grid-column: 1 / -1; grid-template-columns: repeat(3, 1fr); gap: 20px; }
+  .st-strips { grid-column: 1 / -1; grid-template-columns: 1fr 1fr; gap: 16px 24px; }
 }
 @container st-page (max-width: 560px) {
   .st-charts { grid-template-columns: 1fr; }
@@ -237,7 +243,10 @@ var CSS = `
 
 // ── Data ──────────────────────────────────────────────────────────────────
 // CSV columns, as written by speedtest-log.sh.
-var TIME = 0, SERVER = 1, LAT = 2, JIT = 3, LOSS = 4, DL = 5, UL = 6, URL_ = 7;
+var TIME = 0, SERVER = 1, LAT = 2, JIT = 3, LOSS = 4, DL = 5, UL = 6, URL_ = 7, DL_LAT = 8, UL_LAT = 9;
+// Worked out by parseCsv: latency under load in the worse direction, and how
+// far that is above the idle latency, which is the bufferbloat.
+var LOADED = 10, BLOAT = 11;
 
 // Some Ookla servers repeat the city: "Name - City - City".
 var SVR_NAME_RE = /^(.*)\s[-\u2013\u2014]\s(.*)\s[-\u2013\u2014]\s\2$/;
@@ -255,6 +264,13 @@ function parseCsv(text) {
   return (text || '').trim().split('\n').slice(1)
     .map(function(l) { return l.trim().split(','); })
     .filter(function(p) { return p.length >= 7; })
+    .map(function(p) {
+      // Empty for failed tests, and for results from before 1.4.0.
+      var worst = Math.max(num(p[DL_LAT]) || 0, num(p[UL_LAT]) || 0);
+      p[LOADED] = worst || null;
+      p[BLOAT] = worst ? Math.max(0, worst - num(p[LAT])) : null;
+      return p;
+    })
     .sort(function(a, b) { return a[TIME] < b[TIME] ? -1 : a[TIME] > b[TIME] ? 1 : 0; });
 }
 
@@ -279,6 +295,35 @@ function quantile(sorted, q) {
 }
 
 function speedDigits(v) { return v >= 100 || v === 0 ? 0 : 1; }
+
+// The scale most bufferbloat tests use, so that results can be compared.
+function bloatGrade(v) { return v < 5 ? 'A+' : v < 30 ? 'A' : v < 60 ? 'B' : v < 200 ? 'C' : v < 400 ? 'D' : 'F'; }
+
+// How bad a figure is, from 0 (green) through 0.5 (amber) to 1 (red). Each list
+// pairs figures with that severity; what lies between them is interpolated.
+var SEVERITY = {
+  lat:   [ [20, 0], [50, 0.15], [100, 0.5], [200, 1] ],
+  bloat: [ [5, 0], [30, 0.15], [60, 0.5], [200, 0.85], [400, 1] ],
+  jit:   [ [2, 0], [10, 0.15], [20, 0.5], [50, 1] ],
+  // None is normal, so any loss at all is set apart from none.
+  loss:  [ [0, 0], [0.01, 0.25], [1, 0.5], [2.5, 0.8], [5, 1] ]
+};
+function severity(kind, v) {
+  var s = SEVERITY[kind];
+  if (v <= s[0][0]) return s[0][1];
+  for (var i = 1; i < s.length; i++)
+    if (v <= s[i][0]) return s[i - 1][1] + (s[i][1] - s[i - 1][1]) * (v - s[i - 1][0]) / (s[i][0] - s[i - 1][0]);
+  return 1;
+}
+// Mixed from the theme's own green, amber and red. In oklch the way between
+// them runs through lime and orange rather than through brown.
+var CAN_MIX = window.CSS && window.CSS.supports && window.CSS.supports('color', 'color-mix(in oklch, red, blue)');
+function severityColor(s) {
+  if (!CAN_MIX) return 'var(--st-' + (s < 0.3 ? 'dl' : s < 0.75 ? 'lat' : 'bad') + ')';
+  var half = s <= 0.5;
+  return 'color-mix(in oklch, var(--st-' + (half ? 'lat' : 'bad') + ') ' + Math.round((half ? s : s - 0.5) * 200)
+    + '%, var(--st-' + (half ? 'dl' : 'lat') + '))';
+}
 
 // The smallest round number that a scale can end on and still hold v.
 function niceMax(v) {
@@ -313,14 +358,18 @@ function resolveColors(root) {
   }
   var probe = document.createElement('span');
   root.appendChild(probe);
-  var out = {};
-  ['text','dim','panel','line','hair','dl','ul','lat','jit','bad','dla','dlb','ula','ulb'].forEach(function(k) {
-    probe.style.color = 'var(--st-' + k + ')';
+  function rgb(color) {
+    probe.style.color = color;
     pixel.clearRect(0, 0, 1, 1);
     pixel.fillStyle = getComputedStyle(probe).color;
     pixel.fillRect(0, 0, 1, 1);
-    out[k] = Array.prototype.slice.call(pixel.getImageData(0, 0, 1, 1).data, 0, 3).join(',');
+    return Array.prototype.slice.call(pixel.getImageData(0, 0, 1, 1).data, 0, 3).join(',');
+  }
+  var out = { severity: [] };
+  ['text','dim','panel','line','hair','dl','ul','lat','jit','bad','dla','dlb','ula','ulb'].forEach(function(k) {
+    out[k] = rgb('var(--st-' + k + ')');
   });
+  for (var i = 0; i <= 20; i++) out.severity.push(rgb(severityColor(i / 20)));
   probe.remove();
   return out;
 }
@@ -349,14 +398,21 @@ var PHASES = {
 var METERS = [
   { k: 'dl',   col: DL,   label: 'Download', unit: 'Mbps', c: 'dl',  dial: 'M12 4v15M5.5 12.5 12 19l6.5-6.5' },
   { k: 'ul',   col: UL,   label: 'Upload',   unit: 'Mbps', c: 'ul',  dial: 'M12 20V5M5.5 11.5 12 5l6.5 6.5' },
-  { k: 'lat',  col: LAT,  label: 'Latency',  unit: 'ms',   c: 'lat', digits: 1 },
-  { k: 'jit',  col: JIT,  label: 'Jitter',   unit: 'ms',   c: 'jit', digits: 1 },
-  { k: 'loss', col: LOSS, label: 'Packet loss', unit: '%', c: 'bad', digits: 1 }
+  { k: 'lat',  col: LAT,  label: 'Latency',  unit: 'ms',   c: 'lat', digits: 1,
+    hint: 'Green up to about 50 ms, amber around 100, red from 200' },
+  // The floor keeps a harmless millisecond from looking like a full scale.
+  { k: 'bloat', col: BLOAT, label: 'Bufferbloat', unit: 'ms', c: 'lat', digits: 1, floor: 30, grade: bloatGrade,
+    hint: 'How much the latency rises while the line is busy, in whichever direction is worse. '
+      + 'A+ under 5 ms, A under 30, B under 60, C under 200, D under 400, F from there' },
+  { k: 'jit',  col: JIT,  label: 'Jitter',   unit: 'ms',   c: 'jit', digits: 1,
+    hint: 'Green up to about 10 ms, amber around 20, red from 50' },
+  { k: 'loss', col: LOSS, label: 'Packet loss', unit: '%', c: 'bad', digits: 1,
+    hint: 'Green without any, amber around 1%, red from 5%' }
 ];
 
 var CHARTS = [
   { k: 'speed', title: 'Speed',   unit: 'Mbps', wide: true, series: [['Download', DL, 'dl'], ['Upload', UL, 'ul']] },
-  { k: 'delay', title: 'Latency and jitter', unit: 'ms',    series: [['Latency', LAT, 'lat'], ['Jitter', JIT, 'jit']] },
+  { k: 'delay', title: 'Latency and jitter', unit: 'ms',    series: [['Latency', LAT, 'lat'], ['Under load', LOADED, 'lat', true], ['Jitter', JIT, 'jit']] },
   // Loss is a handful of separate events, which a line would smear together.
   { k: 'loss',  title: 'Packet loss', unit: '%', min: 1, bars: true, series: [['Loss', LOSS, 'bad']] }
 ];
@@ -367,6 +423,7 @@ var COLUMNS = [
   { label: 'Download', col: DL },
   { label: 'Upload', col: UL },
   { label: 'Latency', col: LAT, asc: true },
+  { label: 'Bufferbloat', col: BLOAT, asc: true },
   { label: 'Jitter', col: JIT, asc: true },
   { label: 'Loss', col: LOSS },
   { label: 'Result' }
@@ -402,6 +459,7 @@ function makeMeter(def, id) {
   var m = { max: 1, known: false };
   m.num = E('span', { 'class': 'st-num' }, [ '\u2014' ]);
   m.rng = E('div', { 'class': 'st-rng' });
+  m.grade = E('span', { 'class': 'st-grade' });
   var unit = E('span', { 'class': 'st-unit' }, [ def.unit ]);
   var vars = '--st-c:var(--st-' + def.c + ')';
 
@@ -429,7 +487,7 @@ function makeMeter(def, id) {
     ]);
   } else {
     m.node = E('div', { 'class': 'st-meter st-strip st-none st-solo', 'style': vars }, [
-      E('div', { 'class': 'st-strip-hd' }, [ E('span', {}, [ def.label ]), E('span', {}, [ m.num, unit ]) ]),
+      E('div', { 'class': 'st-strip-hd' }, [ E('span', def.hint ? { 'title': def.hint } : {}, [ def.label, m.grade ]), E('span', {}, [ m.num, unit ]) ]),
       E('div', { 'class': 'st-rail' }, [
         E('span', { 'class': 'st-span' }), E('span', { 'class': 'st-pin' })
       ]),
@@ -440,7 +498,7 @@ function makeMeter(def, id) {
   function digits(v) { return def.digits === undefined ? speedDigits(v) : def.digits; }
   function pct(name, v) { m.node.style.setProperty(name, String(Math.round(Math.max(0, Math.min(v / m.max, 1)) * 1000) / 10)); }
   function rescale(top) {
-    m.max = niceMax(top);
+    m.max = niceMax(Math.max(top, def.floor || 0));
     if (m.end) m.end.textContent = (+m.max.toPrecision(3)).toLocaleString();
     if (m.known) { pct('--lo', m.lo); pct('--hi', m.hi); pct('--avg', m.avg); }
   }
@@ -456,6 +514,8 @@ function makeMeter(def, id) {
     }
     var top = vals.length ? vals[vals.length - 1] : 0;
     rescale(top);
+    if (!def.dial && m.known) m.node.style.setProperty('--st-usual', 'linear-gradient(90deg,'
+      + [ m.lo, (m.lo + m.hi) / 2, m.hi ].map(function(v) { return severityColor(severity(def.k, v)); }).join(',') + ')');
     m.rng.textContent = '';
     if (!m.known) return;
     var lo = fmtNum(m.lo, digits(m.lo)), hi = fmtNum(m.hi, digits(m.hi));
@@ -469,6 +529,10 @@ function makeMeter(def, id) {
     m.node.classList.toggle('st-none', v === null);
     if (v !== null && v > m.max) rescale(v);
     pct('--v', v || 0);
+    m.grade.textContent = v !== null && def.grade ? def.grade(v) : '';
+    // A strip's place says how the figure compares with your own history, its
+    // colour how good it is in itself.
+    if (!def.dial && v !== null) m.node.style.setProperty('--st-c', severityColor(severity(def.k, v)));
     if (v === null) { m.num.textContent = '\u2014'; m.shown = 0; return; }
     var from = m.shown || 0, d = digits(v), t0 = null;
     if (!ms || calmMotion()) { m.shown = v; m.num.textContent = fmtNum(v, d); return; }
@@ -565,8 +629,12 @@ return view.extend({
       m.set(last ? num(last[t.col]) : null, self._root && self._root.isConnected ? 800 : 0);
     });
 
-    var lossy = good.filter(function(p) { return num(p[LOSS]) > 0; }).length;
-    el.lossNote.textContent = !good.length ? '' : lossy ? 'Seen in ' + lossy + ' of ' + good.length + ' tests' : 'None in ' + good.length + ' tests';
+    // Some servers don't report loss. Those tests say nothing either way.
+    var told = good.filter(function(p) { return num(p[LOSS]) !== null; });
+    var lossy = told.filter(function(p) { return num(p[LOSS]) > 0; }).length;
+    el.lossNote.textContent = !good.length ? '' : !told.length ? 'Not reported'
+      : (lossy ? 'Seen in ' + lossy + ' of ' : 'None in ') + told.length + (told.length === 1 ? ' test' : ' tests')
+        + (told.length < good.length ? ' that report' + (told.length === 1 ? 's' : '') + ' it' : '');
 
     st.good = good;
     this._feedCharts(key);
@@ -591,7 +659,13 @@ return view.extend({
     }
     var frag = document.createDocumentFragment();
     rows.forEach(function(p) {
-      var bad = isFail(p), url = safeHref(p[URL_]), loss = num(p[LOSS]);
+      var bad = isFail(p), url = safeHref(p[URL_]), loss = num(p[LOSS]), bloat = num(p[BLOAT]);
+      // Coloured only when worth a look; a green table would hide those.
+      function rated(title, kind, v, text) {
+        var cell = td(title, bad || v === null ? '\u2014' : text), s = bad || v === null ? 0 : severity(kind, v);
+        if (s >= 0.25) cell.style.color = severityColor(s);
+        return cell;
+      }
       function td(title, text, cls) {
         return E('div', { 'class': 'td' + (cls ? ' ' + cls : ''), 'data-title': title }, [ text ]);
       }
@@ -600,10 +674,10 @@ return view.extend({
         td('Server', bad ? E('span', { 'class': 'st-fail' }, [ serverName(p) ]) : serverName(p), 'st-l st-srv'),
         bad ? td('Download', '\u2014') : speed('Download', p, DL, 'dl'),
         bad ? td('Upload', '\u2014') : speed('Upload', p, UL, 'ul'),
-        td('Latency',  bad ? '\u2014' : fmtNum(num(p[LAT]), 1)),
-        td('Jitter',   bad ? '\u2014' : fmtNum(num(p[JIT]), 1)),
-        td('Loss', bad || loss === null ? '\u2014' : loss.toFixed(1) + '%',
-          bad || !loss ? '' : loss > 5 ? 'st-fail' : 'st-warn'),
+        rated('Latency', 'lat', num(p[LAT]), fmtNum(num(p[LAT]), 1)),
+        rated('Bufferbloat', 'bloat', bloat, '+' + fmtNum(bloat, 1)),
+        rated('Jitter', 'jit', num(p[JIT]), fmtNum(num(p[JIT]), 1)),
+        rated('Loss', 'loss', loss, fmtNum(loss, 1) + '%'),
         td('Result', url
           ? E('a', { 'href': url, 'target': '_blank', 'rel': 'noopener noreferrer' }, [ 'View' ])
           : '\u2014')
@@ -627,7 +701,7 @@ return view.extend({
           data: { labels: [], datasets: def.series.map(function(s) {
             if (def.bars) return { label: s[0], data: [], borderRadius: 2, minBarLength: 0, maxBarThickness: 10,
                                    barPercentage: 1, categoryPercentage: 0.9 };
-            return { label: s[0], data: [], fill: true, borderWidth: 2, cubicInterpolationMode: 'monotone',
+            return { label: s[0], data: [], fill: !s[3], borderDash: s[3] ? [ 5, 4 ] : [], borderWidth: 2, cubicInterpolationMode: 'monotone',
                      pointHoverRadius: 5, spanGaps: true };
           }) },
           options: {
@@ -679,14 +753,17 @@ return view.extend({
 
   _feedCharts: function(key) {
     var st = this._state[key], good = st.good || [];
-    var radius = good.length > 40 ? 0 : 2.5;
     CHARTS.forEach(function(def) {
       var ch = st.charts[def.k];
       if (!ch) return;
       ch.data.labels = good.map(function(p) { return p[TIME]; });
       def.series.forEach(function(s, i) {
-        ch.data.datasets[i].data = good.map(function(p) { return num(p[s[1]]); });
-        ch.data.datasets[i].pointRadius = def.wide ? 0 : radius;
+        var vals = good.map(function(p) { return num(p[s[1]]); });
+        ch.data.datasets[i].data = vals;
+        // Counted per line: right after an upgrade only a few results have a
+        // latency under load, and a lone one has no line to be seen by.
+        var n = vals.filter(function(v) { return v !== null; }).length;
+        ch.data.datasets[i].pointRadius = def.wide || n > 40 ? 0 : 2.5;
       });
       ch.update();
     });
@@ -703,11 +780,18 @@ return view.extend({
         if (!ch) return;
         def.series.forEach(function(s, i) {
           var ds = ch.data.datasets[i];
-          if (def.bars) { ds.backgroundColor = rgb(s[2]); return; }
+          if (def.bars) {
+            ds.backgroundColor = function(ctx) {
+              var v = ctx.parsed ? ctx.parsed.y : 0;
+              return 'rgb(' + c.severity[Math.round(severity(def.k, v || 0) * 20)] + ')';
+            };
+            return;
+          }
           // Speeds repeat the sweep of their dial, left to right.
           var a = def.wide ? s[2] + 'a' : s[2], b = def.wide ? s[2] + 'b' : s[2];
           ds.pointBackgroundColor = ds.pointBorderColor = ds.stEnd = rgb(b);
           ds.stHalo = rgb(b, 0.25);
+          if (s[3]) ds.pointBackgroundColor = rgb('panel');
           ds.borderWidth = def.wide ? 2.5 : 2;
           ds.borderColor = function(ctx) {
             var r = ctx.chart.chartArea;
@@ -895,12 +979,25 @@ return view.extend({
       if (/\[no-wg-ip\]/.test(svr)) {
         self._say(key, 'error', 'No WireGuard interface has an IP address, so the test did not run. '
           + 'Check that the tunnel is connected, or pick the interface under Settings.');
+      } else if (/\[ookla-limit\]/.test(svr)) {
+        self._say(key, 'error', 'Ookla is refusing tests for now because there were too many. '
+          + 'This clears by itself but can take hours. The server and your connection are not at fault.');
       } else if (/^TIMEOUT/.test(newest[SERVER])) {
         self._say(key, 'error', 'The test timed out ' + svr + '. The server may be unreachable on this connection.');
       } else {
         self._say(key, 'error', 'The test failed ' + svr + '. Details are in ' + sec.log + '.');
       }
     });
+  },
+
+  // ── Versions ────────────────────────────────────────────────────────────
+  _showAbout: function(st) {
+    if (!st.version) return;
+    var cli = st.cli === 'missing' ? 'Speedtest CLI not installed'
+            : st.cli ? 'Speedtest CLI ' + st.cli : '';
+    this._aboutEl.textContent = 'luci-app-speedtest ' + st.version + (cli ? ' \u00b7 ' + cli : '');
+    if (VERSION !== st.version)
+      this._aboutEl.append(' \u00b7 ', E('strong', {}, [ 'This page is an older copy (' + VERSION + '). Press Ctrl+F5.' ]));
   },
 
   // ── Clearing ────────────────────────────────────────────────────────────
@@ -932,7 +1029,8 @@ return view.extend({
       rows: [], good: [], charts: {}, el: el, open: false, sortCol: TIME, sortAsc: false
     };
 
-    function dot(c, sweep) {
+    function dot(c, sweep, hollow) {
+      if (hollow) return E('span', { 'class': 'st-dot', 'style': 'box-sizing:border-box;border:2px solid var(--st-' + c + ')' });
       return E('span', { 'class': 'st-dot', 'style': 'background:' + (sweep
         ? 'linear-gradient(90deg,var(--st-' + c + 'a),var(--st-' + c + 'b))' : 'var(--st-' + c + ')') + (sweep ? ';width:16px;border-radius:4px' : '') });
     }
@@ -948,7 +1046,7 @@ return view.extend({
     el.lossNote = E('span', { 'class': 'st-note' });
     el.now = E('div', { 'class': 'st-now' }, [
       el.meters.dl.node, el.meters.ul.node,
-      E('div', { 'class': 'st-strips' }, [ el.meters.lat.node, el.meters.jit.node, el.meters.loss.node ])
+      E('div', { 'class': 'st-strips' }, [ el.meters.lat.node, el.meters.bloat.node, el.meters.jit.node, el.meters.loss.node ])
     ]);
 
     var charts = E('div', { 'class': 'st-charts' }, CHARTS.map(function(def) {
@@ -956,8 +1054,8 @@ return view.extend({
       return E('div', { 'class': 'st-chart' + (def.wide ? ' st-wide' : '') }, [
         E('div', { 'class': 'st-chart-hd' }, [
           E('span', { 'class': 'st-chart-t' }, [ def.title ]),
-          def.series.length < 2 ? el.lossNote : E('span', {}, def.series.map(function(s) {
-            return E('span', { 'class': 'st-key' }, [ dot(s[2], def.wide), s[0] ]);
+          def.series.length < 2 ? el.lossNote : E('span', { 'class': 'st-keys' }, def.series.map(function(s) {
+            return E('span', { 'class': 'st-key' }, [ dot(s[2], def.wide, s[3]), s[0] ]);
           }))
         ]),
         E('div', { 'class': 'st-cv' }, [ el.canvas[def.k] ])
@@ -1029,7 +1127,8 @@ return view.extend({
       E('h2', { 'class': 'st-h2' }, [ 'Speedtest' ]),
       this._errEl,
       this._section('bb'),
-      this._section('wg')
+      this._section('wg'),
+      this._aboutEl = E('div', { 'class': 'st-about' })
     ]);
     KEYS.forEach(this._draw, this);
     this._apply(data);
@@ -1049,8 +1148,10 @@ return view.extend({
         root.querySelectorAll('.st-cv').forEach(function(el) { el.textContent = 'Charts could not be loaded.'; });
       });
       // A scheduled test, or one started elsewhere, may be in flight.
-      api.json('/cgi-bin/status.cgi').then(function(st) {
-        if (self._root === root && !self._run && st.running && SECTIONS[st.type]) self._follow(st.type, st.age);
+      api.json('/cgi-bin/status.cgi?about=1').then(function(st) {
+        if (self._root !== root) return;
+        self._showAbout(st);
+        if (!self._run && st.running && SECTIONS[st.type]) self._follow(st.type, st.age);
       }).catch(function() {});
     })();
 

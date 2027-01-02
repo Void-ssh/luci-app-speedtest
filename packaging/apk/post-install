@@ -1,6 +1,6 @@
 #!/bin/sh
 
-HEADER="timestamp,server,latency_ms,jitter_ms,packet_loss,download_mbps,upload_mbps,result_url"
+HEADER="timestamp,server,latency_ms,jitter_ms,packet_loss,download_mbps,upload_mbps,result_url,download_latency_ms,upload_latency_ms"
 
 mkdir -p /root/website
 
@@ -44,7 +44,7 @@ echo " retention). Your edits are preserved across upgrades."
 echo ""
 echo " PREREQUISITE: Ookla CLI at /root/speedtest"
 echo "   cd /root"
-echo "   wget -qO st.tgz https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-aarch64.tgz"
+echo "   wget -qO st.tgz https://install.speedtest.net/app/cli/ookla-speedtest-1.3.0-linux-aarch64.tgz"
 echo "   tar -xzf st.tgz speedtest && chmod +x /root/speedtest && rm st.tgz"
 echo "======================================================"
 

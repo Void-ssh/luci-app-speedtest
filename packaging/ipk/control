@@ -1,5 +1,5 @@
 Package: luci-app-speedtest
-Version: 1.3.0
+Version: 1.4.2
 Depends: uhttpd, luci-base, rpcd, ubus
 Section: luci
 Category: LuCI

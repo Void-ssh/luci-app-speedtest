@@ -24,6 +24,9 @@ Adds a **Status → Speedtest** page. No other LuCI pages are modified.
   server-side watchdog so a hung test can't wedge the UI
 - Every result shown against your own usual range, so you can tell a bad day
   from a normal one
+- Bufferbloat: how much the latency rises while the line is busy, graded A+ to F
+- Latency, jitter, bufferbloat and packet loss coloured from green to red by how
+  good they are
 - Optional automatic tests, from hourly to once a day
 - Settings tab for servers, schedule, time limits and history size
 - Drawn with stock LuCI widgets and the active theme's own colours
@@ -79,10 +82,10 @@ Download the file matching your OpenWrt version from
 
 ```sh
 # OpenWrt 21.02 - 24.10
-opkg install ./luci-app-speedtest_1.3.0_all.ipk
+opkg install ./luci-app-speedtest_1.4.2_all.ipk
 
 # OpenWrt 25.12 and newer
-apk add --allow-untrusted ./luci-app-speedtest-1.3.0-r1.apk
+apk add --allow-untrusted ./luci-app-speedtest-1.4.2-r1.apk
 ```
 
 `--allow-untrusted` is needed because the package isn't signed with a key your
@@ -96,7 +99,7 @@ Install it yourself, picking the right architecture:
 
 ```sh
 cd /root
-wget -qO st.tgz https://install.speedtest.net/app/cli/ookla-speedtest-1.2.0-linux-aarch64.tgz
+wget -qO st.tgz https://install.speedtest.net/app/cli/ookla-speedtest-1.3.0-linux-aarch64.tgz
 tar -xzf st.tgz speedtest
 chmod +x /root/speedtest
 rm st.tgz
@@ -190,11 +193,52 @@ A few implementation details that are less obvious than they look:
   If your CLI build misbehaves with it, turn off "Live speeds" in Settings.
 - **Its throughput fields are bytes per second**, not bits — divide by 125000
   for Mbps, not 1000000.
+- **Pinned VPN servers are tested over IPv4 when they have to be.** Given a
+  server with both kinds of address, CLI 1.2.0 picks IPv6, which a tunnel with only
+  an IPv4 address can't carry. It has no IPv4-only option, so the worker puts the
+  server's IPv4 address in `/etc/hosts` for the length of the test, tagged
+  `# luci-app-speedtest`, and remembers the server in
+  `/root/website/speedtest-ipv4-hosts`.
 - **Tests outlive the CGI process** that started them. uhttpd reaps CGI children
   quickly, so the worker is detached and tracked through a lock file, with the
   Ookla process's own PID recorded separately so a stale lock can reap it.
 - **Results are never served from `/www` directly.** They're read back through
   an authenticated endpoint, so your history isn't world-readable on the LAN.
+
+### Bufferbloat
+
+The Ookla CLI measures latency three times: on the idle line, during the
+download and during the upload. Bufferbloat is the worse of the two loaded
+figures minus the idle one. The grades are the ones Waveform's test and others
+use:
+
+| Added latency | Grade | Effect |
+|---|---|---|
+| under 5 ms | A+ | none |
+| 5 to 30 ms | A | hard to notice |
+| 30 to 60 ms | B | calls and games may suffer a little |
+| 60 to 200 ms | C | worth fixing, for example with SQM |
+| 200 to 400 ms | D | calls and games suffer badly |
+| 400 ms or more | F | the line is hard to use while busy |
+
+The test runs on the router, so this covers the line and not your Wi-Fi. On very
+fast lines the router's own load can add a little. The figures come with the
+detailed output, so they are missing when `ST_LIVE=0`.
+
+### Colours
+
+A strip's position shows how a figure compares with your own history. Its colour
+shows how good it is in itself, on a continuous scale:
+
+| | Green | Amber | Red |
+|---|---|---|---|
+| Latency | up to 50 ms | 100 ms | from 200 ms |
+| Bufferbloat | up to 30 ms | 60 ms | from 400 ms |
+| Jitter | up to 10 ms | 20 ms | from 50 ms |
+| Packet loss | none | 1% | from 5% |
+
+These limits are rules of thumb for calls and games. A VPN to another country
+can't reach the green range for latency if the distance is too great.
 
 ### Authentication
 
@@ -270,6 +314,10 @@ ten the licence hasn't been accepted, or the binary is the wrong architecture.
 address, so there was nothing to bind the test to. Usually the tunnel simply
 isn't connected. List what exists with `ip link show type wireguard`; if an
 interface is up and addressed but still not used, set `WG_IFACE` to its name.
+
+**Tests record `ERROR [ookla-limit]`** — Ookla is refusing them because there
+were too many. It doesn't publish the limit, and it can take hours to clear.
+Testing again meanwhile may prolong it, so wait, and schedule tests less often.
 
 **VPN tests time out against specific servers** — many VPN providers block or
 throttle particular Ookla endpoints. Set `WG_SERVERS=""` to auto-select.

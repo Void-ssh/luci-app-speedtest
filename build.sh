@@ -34,6 +34,13 @@ DIST=dist
 rm -rf "$BUILD"
 mkdir -p "$BUILD" "$DIST"
 
+# The page and the CGI scripts both report the version, so that a browser
+# still showing the old page after an upgrade can be told apart.
+stamp_version() {  # stamp_version <data dir>
+    sed -i "s/@VERSION@/$VERSION/g" "$1/root/website/st-common.sh" \
+        "$1/www/luci-static/resources/view/status/speedtest.js"
+}
+
 # ── ipk ─────────────────────────────────────────────────────────────────────
 # The live config ships in the payload and is registered in conffiles, so opkg
 # preserves local edits and writes any new default alongside as .conf-opkg.
@@ -47,6 +54,7 @@ build_ipk() {
     cp packaging/ipk/control packaging/ipk/conffiles \
        packaging/ipk/preinst packaging/ipk/postinst packaging/ipk/prerm "$root/ctl/"
     sed -i "s/@VERSION@/$VERSION/g" "$root/ctl/postinst"
+    stamp_version "$root/data"
 
     size=$(du -sb "$root/data" | cut -f1)
     sed -i "s/^Installed-Size: .*/Installed-Size: $size/" "$root/ctl/control"
@@ -77,6 +85,7 @@ build_apk() {
     mkdir -p "$root/data" "$root/ctl"
     cp -a src/. "$root/data/"
     cp "$CONF_SRC" "$root/data/etc/speedtest.conf.default"
+    stamp_version "$root/data"
     # apk expects the lifecycle scripts to be dotfiles inside the package.
     # They are stored undotted in the repo: hidden files are invisible to most
     # file pickers and are silently dropped by GitHub's web upload page.
